@@ -41,10 +41,11 @@ STEP_ORDER = (
     ("backup", "pin", "nothing is stopped before the backup that could undo it"),
     ("infra", "database", "the site is removed before its bindings and slug are released"),
     ("group notice", "database", "the line goes to a group while the group is still bound"),
+    ("database", "telegram links", "the links end in a transaction of their own AFTER the one that holds `trips` (H3)"),
     ("database", "profile", "the profile is deleted after the trip is retired"),
     ("profile", "confirm down", "the last step confirms nothing came back"),
 )
-DB_REVOKES = ("expire_codes", "revoke_group_tokens", "revoke_telegram_links")
+DB_REVOKES = ("expire_codes", "revoke_group_tokens")
 DB_AFTER = ("close_sessions", "close_whatsapp", "close_all_bindings", "clear_runtime_route", "rename_slug")
 
 
@@ -58,8 +59,7 @@ def db_violations(names) -> list[str]:
     out = [f"{r!r} must come before {c!r}" for r in DB_REVOKES if r in names for c in DB_AFTER if c in names
            if names.index(r) >= names.index(c)]
     if "revoke_telegram_links" in names:
-        out += [f"{r!r} must come before 'revoke_telegram_links'" for r in ("expire_codes", "revoke_group_tokens")
-                if names.index(r) >= names.index("revoke_telegram_links")]
+        out.append("the Telegram link revoke is not a statement of the database transaction: it deadlocked there (H3)")
     if "clear_pin" in names and names.index("clear_pin") != len(names) - 1:
         out.append("the pin clear is the last statement (#349/#461)")
     return out
@@ -78,8 +78,10 @@ class TheOrderAsData(unittest.TestCase):
         named = re.search(r"ordered step list as data: `([^`]+)`", text)
         self.assertIsNotNone(named, "the spec no longer names the step list in that sentence")
         spec_steps = [s.strip() for s in named.group(1).split(",")]
-        self.assertEqual([s.name for s in tm.STEPS if s.name != "group notice"], spec_steps)
-        self.assertEqual([s.name for s in tm.STEPS].count("group notice"), 1)
+        request_only = ("group notice", "telegram links")
+        self.assertEqual([s.name for s in tm.STEPS if s.name not in request_only], spec_steps)
+        for name in request_only:
+            self.assertEqual([s.name for s in tm.STEPS].count(name), 1)
 
     def test_the_two_order_sensitive_facts_hold_in_the_step_list(self):
         self.assertEqual(step_violations(s.name for s in tm.STEPS), [])
@@ -87,16 +89,16 @@ class TheOrderAsData(unittest.TestCase):
     def test_the_two_order_sensitive_facts_hold_in_the_database_statements(self):
         for retired in (False, True):
             for request in (False, True):
-                names = tm.db_statements(already_retired=retired, request_driven=request)
+                names = tm.db_statements(already_retired=retired)
                 self.assertEqual(db_violations(names), [], (retired, request))
 
     def test_the_group_notice_and_the_telegram_links_are_the_owners_request_only(self):
         self.assertEqual(next(s for s in tm.STEPS if s.name == "group notice").modes, ("request",))
-        self.assertNotIn("revoke_telegram_links", tm.db_statements(already_retired=False, request_driven=False))
-        self.assertIn("revoke_telegram_links", tm.db_statements(already_retired=False, request_driven=True))
+        self.assertEqual(next(s for s in tm.STEPS if s.name == "telegram links").modes, ("request",))
+        self.assertNotIn("revoke_telegram_links", tm.DB_ORDER, "a step of its own, not a statement of the database transaction")
 
     def test_an_already_retired_slug_is_not_renamed_again(self):
-        self.assertNotIn("rename_slug", tm.db_statements(already_retired=True, request_driven=True))
+        self.assertNotIn("rename_slug", tm.db_statements(already_retired=True))
 
     def test_every_step_the_command_line_ran_before_is_still_run_by_it(self):
         cli = [s.name for s in tm.STEPS if "cli" in s.modes]
@@ -114,14 +116,14 @@ class TheCheckerCanFail(unittest.TestCase):
                 self.assertTrue(step_violations(swapped(names, a, b)), f"swapping {a!r} and {b!r} went unseen")
 
     def test_every_revoke_is_caught_when_moved_behind_a_close(self):
-        names = list(tm.db_statements(already_retired=False, request_driven=True))
+        names = list(tm.db_statements(already_retired=False))
         for revoke in DB_REVOKES:
             for close in DB_AFTER:
                 with self.subTest(revoke=revoke, close=close):
                     self.assertTrue(db_violations(swapped(names, revoke, close)))
 
     def test_the_pin_clear_moving_up_is_caught(self):
-        names = list(tm.db_statements(already_retired=False, request_driven=True))
+        names = list(tm.db_statements(already_retired=False))
         self.assertTrue(db_violations(swapped(names, "clear_pin", "rename_slug")))
 
 
@@ -167,6 +169,7 @@ class WhatRuns(unittest.TestCase):
                 mock.patch.object(tm, "delete_profile_and_watch", lambda *a, **k: (events.append("profile") or (True, 0))),
                 mock.patch.object(tm, "confirm_gateway_down", record("confirm down", True)),
                 mock.patch.object(tm, "open_telegram_groups", lambda t: events.append("group notice") or []),
+                mock.patch.object(tm, "revoke_telegram_links", lambda t: events.append("telegram links") or {}),
                 mock.patch.object(tm, "table_exists", lambda t: False),
                 mock.patch.object(tm, "psql", psql),
                 mock.patch.object(tm.time, "sleep", lambda s: None),
@@ -177,6 +180,7 @@ class WhatRuns(unittest.TestCase):
                 for p in patches:
                     stack.enter_context(p)
                 run = tm.Run(dict(TRIP), mode=mode, choice="remove_all")
+                run.recheck = lambda: True
                 run.trip_dir = tmp / "trips" / "japan-2026"
                 run.originals = 0
                 run.b = None
@@ -196,6 +200,8 @@ class WhatRuns(unittest.TestCase):
         events, _tx, done = self.run_steps(mode="request")
         self.assertEqual([e["name"] for e in done.steps], [s.name for s in tm.STEPS])
         self.assertLess(events.index("group notice"), events.index("database"), events)
+        self.assertLess(events.index("database"), events.index("telegram links"), events)
+        self.assertLess(events.index("telegram links"), events.index("profile"), events)
         self.assertLess(events.index("allowlist"), events.index("profile"), events)
 
     def test_reordering_the_list_reorders_what_runs_and_the_checker_sees_it(self):
@@ -210,14 +216,13 @@ class WhatRuns(unittest.TestCase):
                 self.assertTrue(step_violations([s.name for s in reordered]))
 
     def test_the_transaction_is_built_from_the_statement_list_in_its_order(self):
-        for mode, driven in (("cli", False), ("request", True)):
+        for mode in ("cli", "request"):
             _events, transactions, _done = self.run_steps(mode=mode)
             self.assertEqual(len(transactions), 1)
             sql = transactions[0]
             markers = [
                 ("expire_codes", "UPDATE control_plane.chat_binding_codes SET state = 'expired'"),
                 ("revoke_group_tokens", "UPDATE control_plane.telegram_group_binding_tokens SET expires_at = now()"),
-                ("revoke_telegram_links", "UPDATE control_plane.telegram_organizer_trip_links"),
                 ("close_sessions", "UPDATE control_plane.intake_sessions SET expired_at = now()"),
                 ("close_whatsapp", "AND platform = 'whatsapp'"),
                 ("close_all_bindings", "UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'trip_destroyed', transport_address = NULL, phone_last4 = NULL"),
@@ -227,15 +232,13 @@ class WhatRuns(unittest.TestCase):
             ]
             at = {}
             for name, snippet in markers:
-                if name == "revoke_telegram_links" and not driven:
-                    self.assertNotIn(snippet, sql, "the operator's command never ends Telegram links")
-                    continue
                 self.assertIn(snippet, sql, name)
                 at[name] = sql.index(snippet)
             present = [n for n, _ in markers if n in at]
             self.assertEqual(sorted(present, key=at.get), present, "the SQL is not in the statement list's order")
             self.assertEqual(db_violations(present), [])
             self.assertTrue(sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;"))
+            self.assertNotIn("telegram_organizer_trip_links", sql, "neither caller's database transaction ends Telegram links")
 
     def test_reordering_the_statement_list_reorders_the_sql_and_the_checker_sees_it(self):
         swapped_order = tuple(swapped(tm.DB_ORDER, "revoke_group_tokens", "close_all_bindings"))
@@ -245,7 +248,7 @@ class WhatRuns(unittest.TestCase):
                 tm.retire_in_db({"id": "trip_abcdefgh12", "slug": "retired-x-20260101", "orig": "x"})
             sql = captured[-1]
             self.assertLess(sql.index("closed_reason = 'trip_destroyed'"), sql.index("telegram_group_binding_tokens SET"))
-            self.assertTrue(db_violations(tm.db_statements(already_retired=True, request_driven=False)))
+            self.assertTrue(db_violations(tm.db_statements(already_retired=True)))
 
 
 if __name__ == "__main__":

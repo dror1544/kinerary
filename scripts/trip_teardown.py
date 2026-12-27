@@ -90,8 +90,10 @@ the only copy of whatever the trip held.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import dataclasses
+import fcntl
 import importlib.util
 import json
 import os
@@ -320,7 +322,7 @@ def load_provisioning_env() -> None:
         if not env_file.is_file():
             continue
         for line in env_file.read_text().splitlines():
-            m = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line.strip())
+            m = re.fullmatch(r"([A-Z_][A-Z0-9_]*)=(.*)", line.strip())
             if m:
                 os.environ.setdefault(m.group(1), m.group(2).strip().strip('"').strip("'"))
 
@@ -352,16 +354,20 @@ def is_vm_container(topo) -> bool:
 
 # ── what is there ────────────────────────────────────────────────────────────
 
-def resolve(target: str, *, lift_refused_states: bool = False) -> dict:
+def resolve(target: str, *, lift_refused_states: bool = False, request_driven: bool = False) -> dict:
     """What is there to tear down, and the refusals that protect it.
 
-    `lift_refused_states` is the ONE thing the owner's deletion request changes (spec, "How it runs" point 3): the
-    forced command passes True for the trip and phase a confirmed, claimed request names, and nothing else does. It lifts
-    REFUSED_STATES and only that. The two refusals below it protect a DIFFERENT trip (a profile another trip's open
-    binding names, and a protected profile) and are asked on both paths, whatever this says (AC-22)."""
-    if TRIP_ID.match(target):
+    `lift_refused_states` is the ONE thing the owner's deletion request changes about who may be torn down (spec, "How it
+    runs" point 3): the forced command passes True for the trip and phase a confirmed, claimed request names, and nothing
+    else does. It lifts REFUSED_STATES and only that. The refusals below it protect a DIFFERENT trip (a profile another
+    trip's open binding names, a profile another live trip's own row names, a protected profile) and are asked on both
+    paths, whatever this says (AC-22, H4).
+
+    `request_driven` is the owner's request: the profile is the one the trip's own row records (`trips.hermes_profile`)
+    before any guess from the slug, which the operator's command has always made."""
+    if TRIP_ID.fullmatch(target):
         where = f"id = '{target}'"
-    elif SLUG.match(target):
+    elif SLUG.fullmatch(target):
         where = f"slug = '{target}'"
     else:
         raise Refused(f"{target!r} is neither a trip id nor a slug", "bad_target")
@@ -374,7 +380,13 @@ def resolve(target: str, *, lift_refused_states: bool = False) -> dict:
                       "state_refused")
 
     trip["orig"] = resource_slug(trip["slug"], DEPLOY_ROOT / "trips")
-    bound = psql(
+    own = ""
+    if request_driven:
+        # The name the trip itself records. A long slug is cut differently by the companion's builder than by the guess below,
+        # and a trip whose companion was installed before any chat was bound has no binding to read it from: guessing then
+        # meant "nothing to do" over a profile and a gateway that were really there.
+        own = psql(f"SELECT hermes_profile FROM control_plane.trips WHERE id = '{trip['id']}' AND hermes_profile IS NOT NULL")
+    bound = own or psql(
         f"SELECT hermes_profile FROM control_plane.telegram_chat_bindings WHERE trip_id = '{trip['id']}' "
         "AND hermes_profile IS NOT NULL ORDER BY created_at DESC LIMIT 1")
     trip["profile"] = bound or "".join(ch for ch in trip["orig"] if ch.isalnum())
@@ -384,11 +396,7 @@ def resolve(target: str, *, lift_refused_states: bool = False) -> dict:
         raise Refused(f"unsafe profile name {trip['profile']!r}", "unsafe_profile")
     if trip["profile"] in PROTECTED_PROFILES:
         raise Refused(f"profile {trip['profile']!r} is not a trip companion", "profile_protected")
-    shared = psql(
-        f"SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE hermes_profile = '{trip['profile']}' "
-        f"AND trip_id <> '{trip['id']}' AND closed_at IS NULL")
-    if shared and int(shared) > 0:
-        raise Refused(f"profile {trip['profile']!r} is still bound to another trip's open chat", "profile_shared")
+    check_profile_not_shared(trip)
     trip["open_bindings"] = int(psql(
         f"SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = '{trip['id']}' AND closed_at IS NULL") or 0)
     trip["live_group_tokens"] = int(psql(
@@ -401,6 +409,22 @@ def resolve(target: str, *, lift_refused_states: bool = False) -> dict:
     return trip
 
 
+def check_profile_not_shared(trip: dict) -> None:
+    """Both callers, and again just before a request deletes the profile: the companion profile is not another trip's. Two
+    ways it can be: another trip's OPEN chat binding names it, or another LIVE trip's own row does (`trips.hermes_profile`)
+    - a chat the other trip switched away from closes its binding and still leaves the row (H4)."""
+    shared = psql(
+        f"SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE hermes_profile = '{trip['profile']}' "
+        f"AND trip_id <> '{trip['id']}' AND closed_at IS NULL")
+    if shared and int(shared) > 0:
+        raise Refused(f"profile {trip['profile']!r} is still bound to another trip's open chat", "profile_shared")
+    named = psql(
+        f"SELECT count(*) FROM control_plane.trips WHERE hermes_profile = '{trip['profile']}' "
+        f"AND id <> '{trip['id']}' AND slug NOT LIKE 'retired-%'")
+    if named and int(named) > 0:
+        raise Refused(f"profile {trip['profile']!r} is named by another trip that has not been retired", "profile_shared")
+
+
 def interviewer_allows(profile: str) -> bool:
     if not INTERVIEWER_CONFIG.is_file():
         return False
@@ -410,10 +434,33 @@ def interviewer_allows(profile: str) -> bool:
     return isinstance(allow, list) and profile in allow
 
 
+class ProbeFailed(Exception):
+    """A question the teardown asks of the machine (is the gateway running? is the supervisor still there?) could not be
+    asked. The request path treats that as a FAILED step: an answer of "not running" built on a failed question is how a
+    gateway stays up under a step that says "nothing to do" (H5). The operator's command has always read a failed question
+    as an empty answer and still does."""
+
+
+_STRICT = {"on": False}
+
+
+@contextlib.contextmanager
+def strict_probes():
+    """The request path's: a probe whose command fails raises ProbeFailed instead of reading as an empty answer."""
+    was = _STRICT["on"]
+    _STRICT["on"] = True
+    try:
+        yield
+    finally:
+        _STRICT["on"] = was
+
+
 def gateway_loaded(profile: str) -> bool:
     if MACOS:
-        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
-        return f"ai.hermes.gateway-{profile}" in out
+        done = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
+        if _STRICT["on"] and done.returncode != 0:
+            raise ProbeFailed("launchctl could not be asked")
+        return f"ai.hermes.gateway-{profile}" in done.stdout
     # The gateway process itself, in the Hermes container. Anchored so
     # japan2026 never matches japan20262.
     return bool(re.search(rf"-p {re.escape(profile)} gateway run\b", _container_ps()))
@@ -427,8 +474,10 @@ def s6_slot(profile: str) -> bool:
 
 
 def _container_ps() -> str:
-    return subprocess.run(["docker", "exec", HERMES_CONTAINER, "ps", "-eo", "args"],
-                          capture_output=True, text=True).stdout
+    done = subprocess.run(["docker", "exec", HERMES_CONTAINER, "ps", "-eo", "args"], capture_output=True, text=True)
+    if _STRICT["on"] and done.returncode != 0:
+        raise ProbeFailed("the Hermes container could not be asked")
+    return done.stdout
 
 
 def gateway_installed(profile: str) -> bool:
@@ -588,7 +637,7 @@ def shared_bridge_route(slug: str) -> Path | None:
     delete (the bridge itself ignores one), and a directory is not a route.
     The file belongs to another process and this removes that one name only."""
     root = os.environ.get("KINERARY_SHARED_BRIDGE_ROUTES_DIR", "").strip()
-    if not root or not SLUG.match(slug):
+    if not root or not SLUG.fullmatch(slug):
         return None
     path = Path(root) / f"{slug}.json"
     if path.is_symlink() or not path.is_file():
@@ -677,7 +726,7 @@ def site_address(topo) -> tuple[str, int]:
 
 # ── the steps ────────────────────────────────────────────────────────────────
 
-def narrow_allowlist(profile: str) -> None:
+def narrow_allowlist(profile: str) -> bool:
     """Remove one entry, keeping the key: a MISSING key means serve-all
     (gateway/config.py), `[]` means default only. Line-level, so the rest of a
     file Hermes itself also writes is left byte for byte."""
@@ -712,7 +761,15 @@ def narrow_allowlist(profile: str) -> None:
     if json.dumps(after, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise RuntimeError("allowlist edit would change more than the one entry — left untouched")
     INTERVIEWER_CONFIG.write_text(new_text)
-    subprocess.run([hermes(), "--profile", "trip-intake", "gateway", "restart"], capture_output=True, text=True)
+    return restart_interviewer()
+
+
+def restart_interviewer() -> bool:
+    """Restart the interviewer so the narrowed allowlist takes effect. True when the restart command exited 0. The command
+    line has never looked at the answer; the request path does, because an interviewer that kept its old list keeps the
+    ticker that recreates the profile."""
+    done = subprocess.run([hermes(), "--profile", "trip-intake", "gateway", "restart"], capture_output=True, text=True)
+    return getattr(done, "returncode", 0) == 0
 
 
 # The document registry and what was derived from it (migrations 0052, 0053,
@@ -724,8 +781,8 @@ def narrow_allowlist(profile: str) -> None:
 # created in 0001_foundation.sql, unrelated to the document-registry work
 # despite the similar name, and it belongs here on its own terms. An earlier
 # report called it a phantom; that was wrong. Whether teardown SHOULD back it
-# up is a separate product question and out of scope for this port — Dror,
-# 2026-09-21.
+# up is a separate product question and out of scope for this port
+# (2026-09-21).
 DOCUMENT_TABLES = (
     "trip_documents",
     "source_artifacts",
@@ -751,9 +808,14 @@ def document_store(trip: dict) -> Path | None:
     """
     load_provisioning_env()
     root = os.environ.get("DOCUMENT_STORE_DIR", "").strip()
-    if not root or not TRIP_ID.match(trip["id"]):
+    if not root or not TRIP_ID.fullmatch(trip["id"]):
         return None
     base = Path(root).resolve()
+    if (base / trip["id"]).is_symlink():
+        # A link is somebody else's directory under this trip's name: the resolved path would pass the check below and
+        # the documents step would remove what it points at (another trip's originals, say).
+        raise Refused("the trip's document directory is a symbolic link; not followed, nothing was torn down",
+                      "document_store_symlink")
     store = (base / trip["id"]).resolve()
     return store if store.parent == base else None
 
@@ -943,14 +1005,23 @@ END
 $route$"""
 
 
-# The deletion request's database step also ends the Telegram access the trip's people hold (spec, "How it runs" point 4,
-# third bullet; AC-15's "no live token or code remains"). The operator's command line never did, and still does not: an
-# operator tearing down a test trip is not a family's trip going away.
+# The deletion request also ends the Telegram access the trip's people hold (spec, "How it runs" point 4, third bullet;
+# AC-15's "no live token or code remains"). The operator's command line never did, and still does not: an operator tearing
+# down a test trip is not a family's trip going away.
 #
 #   telegram_organizer_trip_links, telegram_member_links   a person's Telegram link to THIS trip: revoked
 #   web_sessions.telegram_link_id                          the sessions those links minted: ended, whichever link of
 #                                                          the trip (live or revoked a moment ago) minted them, so a
 #                                                          re-run ends a session the first run's race missed
+#
+# IT IS A STEP OF ITS OWN, with a transaction of its own, right after "database" (H3). It used to be a statement of the
+# database step's transaction, and there it deadlocked with two live writers: a member's removal that records the removed
+# username (its foreign key takes FOR KEY SHARE on `trips`, then the membership-end trigger wants the link rows) and an
+# invite redemption (a membership insert takes the same share, then the trip-password trigger wants the link rows). This
+# transaction held the link rows and then updated `trips` - the slug is in a unique index, so that is a key update, which
+# conflicts with FOR KEY SHARE - the opposite order of both, a real 40P01 in either direction. Out of that transaction it
+# never touches `trips`, so there is no edge to cycle on; and it locks the rows of each table in id order, first, so two
+# runs (or a run and an owner's Unlink that holds one link) meet in one order.
 #
 # The reason is 'membership_ended', and what that value does is READ, not assumed (2026-12-27): the restore path
 # (telegram-link-token.ts, telegram-mini-app.ts) offers only 'owner_unlinked' rows, so a link ended this way is never
@@ -965,29 +1036,33 @@ $route$"""
 # Sessions: only those a link OF THIS TRIP minted are ended (`telegram_link_id` in the trip's two link tables). A session
 # minted by a legacy account-wide link (telegram_organizer_links, pre-per-trip) names that older id and spans the owner's
 # other trips; ending it here would sign the person out of trips that are not going away. Its reach into THIS trip is
-# decided live from the per-trip links (readSessionScope), which are all revoked by the statement above.
+# decided live from the per-trip links (readSessionScope), which are all revoked by the statements below.
 #
-# ORDER, in the transaction: after the binding-code and group-token revokes (the locks redemption takes first), before the
-# bindings close and the slug rename. These tables' foreign key to `trips` is not written by this UPDATE (only
-# revoked_at/revoked_reason change), so it takes no lock on the parent and adds no edge on `trips`. NOT VERIFIED, and
-# listed for boundary review: the row locks THIS statement takes on a trip's link rows (several rows, no ORDER BY, as in
-# #661) against the other writers of those rows (the membership-end trigger, an owner's Unlink, a trip-password
-# change); a deadlock there would abort one of the two transactions (40P01), and this one is safe to run again.
-# NOT guarded with to_regclass the way the WhatsApp statements are: this path exists only on a database that has the
-# deletion-request table, which is newer than both link tables, and a guard here would turn a missing table into a silent
-# skip - the failure this repository keeps paying for. A missing table fails the transaction, loudly, and nothing commits.
-REVOKE_TELEGRAM_LINKS = """UPDATE control_plane.telegram_organizer_trip_links
-   SET revoked_at = now(), revoked_reason = 'membership_ended'
- WHERE trip_id = '{id}' AND revoked_at IS NULL;
-UPDATE control_plane.telegram_member_links
-   SET revoked_at = now(), revoked_reason = 'membership_ended'
- WHERE trip_id = '{id}' AND revoked_at IS NULL;
-UPDATE control_plane.web_sessions
-   SET revoked_at = now()
- WHERE revoked_at IS NULL AND telegram_link_id IN (
-         SELECT id FROM control_plane.telegram_organizer_trip_links WHERE trip_id = '{id}'
-         UNION
-         SELECT id FROM control_plane.telegram_member_links WHERE trip_id = '{id}')"""
+# Idempotent: only rows still live are revoked, and the sessions of every link of the trip are ended whenever they are
+# still live. NOT guarded with to_regclass the way the WhatsApp statements are: this path exists only on a database that
+# has the deletion-request table, which is newer than both link tables, and a guard here would turn a missing table into
+# a silent skip - the failure this repository keeps paying for. A missing table fails the transaction, loudly.
+# The last line it prints is "organizer_links|member_links|sessions", the counts of what THIS run changed.
+REVOKE_TELEGRAM_LINKS = """BEGIN;
+SELECT count(*) FROM (SELECT id FROM control_plane.telegram_organizer_trip_links WHERE trip_id = '{id}' ORDER BY id FOR UPDATE) l;
+SELECT count(*) FROM (SELECT id FROM control_plane.telegram_member_links WHERE trip_id = '{id}' ORDER BY id FOR UPDATE) l;
+WITH organizer AS (
+  UPDATE control_plane.telegram_organizer_trip_links
+     SET revoked_at = now(), revoked_reason = 'membership_ended'
+   WHERE trip_id = '{id}' AND revoked_at IS NULL RETURNING 1),
+member AS (
+  UPDATE control_plane.telegram_member_links
+     SET revoked_at = now(), revoked_reason = 'membership_ended'
+   WHERE trip_id = '{id}' AND revoked_at IS NULL RETURNING 1),
+sessions AS (
+  UPDATE control_plane.web_sessions
+     SET revoked_at = now()
+   WHERE revoked_at IS NULL AND telegram_link_id IN (
+           SELECT id FROM control_plane.telegram_organizer_trip_links WHERE trip_id = '{id}'
+           UNION
+           SELECT id FROM control_plane.telegram_member_links WHERE trip_id = '{id}') RETURNING 1)
+SELECT (SELECT count(*) FROM organizer) || '|' || (SELECT count(*) FROM member) || '|' || (SELECT count(*) FROM sessions);
+COMMIT;"""
 
 RENAME_SLUG = """UPDATE control_plane.trips SET slug = '{new}', updated_at = now()
  WHERE id = '{id}' AND slug = '{slug}'"""
@@ -995,26 +1070,37 @@ RENAME_SLUG = """UPDATE control_plane.trips SET slug = '{new}', updated_at = now
 #: The database step's statements, IN THE ORDER THEY RUN, by name. The transaction is built from this list and nothing
 #: else, so a test that reads it (AC-16) is reading what runs. Why each position is where it is is on the statement's own
 #: comment above: the code expiry and the token revoke come FIRST (the lock order redemption takes, issue #175, #387,
-#: #661), the Telegram links after them, the closes after those, `trips` after all of them, the pin clear LAST (#349/#461).
-DB_ORDER = ("expire_codes", "revoke_group_tokens", "revoke_telegram_links", "close_sessions", "close_whatsapp",
+#: #661), the closes after those, `trips` after all of them, the pin clear LAST (#349/#461). The owner's request's Telegram
+#: link revoke is NOT in this list: it is the step after "database", in a transaction of its own (see REVOKE_TELEGRAM_LINKS).
+DB_ORDER = ("expire_codes", "revoke_group_tokens", "close_sessions", "close_whatsapp",
             "close_all_bindings", "clear_runtime_route", "rename_slug", "clear_pin")
 DB_SQL = {
     "expire_codes": EXPIRE_CHAT_BINDING_CODES, "revoke_group_tokens": REVOKE_GROUP_TOKENS,
-    "revoke_telegram_links": REVOKE_TELEGRAM_LINKS, "close_sessions": CLOSE_SESSIONS,
+    "close_sessions": CLOSE_SESSIONS,
     "close_whatsapp": CLOSE_WHATSAPP_BINDINGS, "close_all_bindings": CLOSE_ALL_BINDINGS,
     "clear_runtime_route": CLEAR_RUNTIME_ROUTE, "rename_slug": RENAME_SLUG, "clear_pin": CLEAR_TEARDOWN_PIN,
 }
 
 
-def db_statements(*, already_retired: bool, request_driven: bool) -> tuple[str, ...]:
-    """DB_ORDER minus what this trip and this caller do not run: a slug already `retired-...` is not renamed again, and
-    only the owner's request ends Telegram links."""
-    return tuple(name for name in DB_ORDER
-                 if not (name == "rename_slug" and already_retired)
-                 and not (name == "revoke_telegram_links" and not request_driven))
+def db_statements(*, already_retired: bool) -> tuple[str, ...]:
+    """DB_ORDER minus what this trip does not run: a slug already `retired-...` is not renamed again."""
+    return tuple(name for name in DB_ORDER if not (name == "rename_slug" and already_retired))
 
 
-def retire_in_db(trip: dict, *, request_driven: bool = False) -> str:
+def revoke_telegram_links(trip_id: str) -> dict:
+    """The owner's request only: end the Telegram links of the trip and the sessions they minted, in a transaction of its own.
+    Returns what this run changed. Safe to run again."""
+    if not TRIP_ID.fullmatch(trip_id):
+        raise Refused("unsafe trip id", "unsafe_trip_id")
+    said = [line for line in psql(REVOKE_TELEGRAM_LINKS.format(id=trip_id)).splitlines()
+            if re.fullmatch(r"[0-9]+\|[0-9]+\|[0-9]+", line.strip())]
+    if len(said) != 1:      # psql also prints command tags (BEGIN, COMMIT) around the one line that matters
+        raise RuntimeError("the link revoke did not say what it changed")
+    organizer, member, sessions = (int(p) for p in said[0].strip().split("|"))
+    return {"organizer_links": organizer, "member_links": member, "sessions": sessions}
+
+
+def retire_in_db(trip: dict) -> str:
     # LOCK ORDER (issue #387), both branches: group-binding tokens, intake
     # sessions, chat bindings, the gateway route (CLEAR_RUNTIME_ROUTE),
     # `trips` (rename branch), then the teardown-pin
@@ -1043,7 +1129,7 @@ def retire_in_db(trip: dict, *, request_driven: bool = False) -> str:
                 break
             new = f"{base}-{n}"
     body = ";\n".join(DB_SQL[name].format(id=trip["id"], new=new, slug=trip["slug"])
-                      for name in db_statements(already_retired=retired, request_driven=request_driven))
+                      for name in db_statements(already_retired=retired))
     psql(f"BEGIN;\n{body};\nCOMMIT;")
     return new
 
@@ -1074,7 +1160,7 @@ def pin_gateway_off(trip: dict) -> str:
     the connection ending, so a crash cannot leave it held.
     """
     profile = trip["profile"]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", profile) or not TRIP_ID.match(trip["id"]):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", profile) or not TRIP_ID.fullmatch(trip["id"]):
         raise Refused(f"unsafe profile or trip id for the gateway pin: {profile!r} {trip['id']!r}", "unsafe_profile")
     if not table_exists("companion_gateways"):
         return "no-table"
@@ -1150,7 +1236,7 @@ INTERVIEWER_POLL_SECONDS = 15
 def interviewer_busy(trip_id: str) -> int:
     """Open, unconfirmed interviews of OTHER trips with a turn inside the quiet window (`updated_at` moves on every turn).
     This trip's own interview is closed by the database step a moment later, so it never holds the wait."""
-    if not TRIP_ID.match(trip_id):
+    if not TRIP_ID.fullmatch(trip_id):
         raise Refused("unsafe trip id", "unsafe_trip_id")
     return int(psql(
         "SELECT count(*) FROM control_plane.intake_sessions "
@@ -1187,7 +1273,9 @@ GROUP_NOTICE = {
 }
 TELEGRAM_GROUP_CHAT_ID = re.compile(r"^-[0-9]{1,20}$")
 _TELEGRAM_TOKEN = re.compile(r"^[0-9]{3,20}:[A-Za-z0-9_-]{20,100}$")
-_TELEGRAM_ROOT = re.compile(r"^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?|http://127\.0\.0\.1(:[0-9]{1,5})?)$")
+# The sender's URL receives the bot token. Telegram's own API, or this machine's loopback (a stand-in): nothing else, and no
+# other https host, whoever wrote the variable (a provisioning.env line sets it for the process too).
+_TELEGRAM_ROOT = re.compile(r"https://api\.telegram\.org|http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?")
 
 
 def notice_text(choice: str, language: str) -> str:
@@ -1213,11 +1301,11 @@ def telegram_sender(environ=None, *, urlopen=None) -> Callable[[str, str], None]
         token = Path(token_file).read_text(encoding="utf-8").strip()
     except OSError:
         raise SenderUnavailable("token_unreadable") from None
-    if not _TELEGRAM_TOKEN.match(token):
+    if not _TELEGRAM_TOKEN.fullmatch(token):
         raise SenderUnavailable("token_malformed")
     root = (environ.get("TELEGRAM_API_ROOT") or "https://api.telegram.org").rstrip("/")
-    if not _TELEGRAM_ROOT.match(root):
-        raise SenderUnavailable("api_root_refused")   # it receives the token: https, or this machine's own loopback
+    if not _TELEGRAM_ROOT.fullmatch(root):
+        raise SenderUnavailable("api_root_refused")   # it receives the token: Telegram's own API, or this machine's own loopback
 
     def send(chat_id: str, text: str) -> None:
         request = urllib.request.Request(
@@ -1231,19 +1319,19 @@ def telegram_sender(environ=None, *, urlopen=None) -> Callable[[str, str], None]
 
 
 def open_telegram_groups(trip_id: str) -> list[str]:
-    if not TRIP_ID.match(trip_id):
+    if not TRIP_ID.fullmatch(trip_id):
         raise Refused("unsafe trip id", "unsafe_trip_id")
     rows = psql(
         "SELECT chat_id FROM control_plane.telegram_chat_bindings "
         f"WHERE trip_id = '{trip_id}' AND platform = 'telegram' AND chat_id ~ '^-[0-9]{{1,20}}$' AND closed_at IS NULL "
         "ORDER BY created_at, id")
-    return [row for row in rows.splitlines() if TELEGRAM_GROUP_CHAT_ID.match(row)]
+    return [row for row in rows.splitlines() if TELEGRAM_GROUP_CHAT_ID.fullmatch(row)]
 
 
 def trip_language(trip_id: str) -> str:
     """The trip's language, "he" or "en", read the way the router reads it (chat-router.ts tripLanguage): a group has no
     language of its own, and anything that is not "he" is English."""
-    if not TRIP_ID.match(trip_id):
+    if not TRIP_ID.fullmatch(trip_id):
         raise Refused("unsafe trip id", "unsafe_trip_id")
     return "he" if psql(f"SELECT companion_intro ->> 'language' FROM control_plane.trips WHERE id = '{trip_id}'") == "he" else "en"
 
@@ -1301,6 +1389,8 @@ class Run:
         self.store: Path | None = None
         self.nfs_root = ""
         self.originals = 0
+        self.store_entries = 0          # everything in the document directory, hidden files and subfolders too (request path)
+        self.prior_steps: list = []     # the request row's own record of earlier runs' steps (request path)
         self.built = True
         # what the steps leave
         self.stamp = ""
@@ -1325,11 +1415,57 @@ class Run:
             self.out(text)
 
 
+def _earlier_run_did(prior_steps: list, names: tuple) -> bool:
+    """Did an earlier run of this very request record one of these steps as done? The request row's own `steps` is the only
+    memory a re-run has; an entry that is not a step record is ignored."""
+    return any(isinstance(e, dict) and e.get("name") in names and e.get("result") == DONE for e in prior_steps)
+
+
+def _last_earlier(prior_steps: list, name: str) -> dict | None:
+    found = [e for e in prior_steps if isinstance(e, dict) and e.get("name") == name]
+    return found[-1] if found else None
+
+
+def _count(entry: dict, key: str) -> int:
+    value = (entry.get("counts") or {}).get(key, 0) if isinstance(entry.get("counts"), dict) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def check_slug_is_not_anothers(trip: dict) -> None:
+    """Both callers. A RETIRED trip still names its directories, container and profile by its old slug, and once that slug
+    is free a new trip may take it: everything under that name is then the NEW trip's. A re-run of the old trip's teardown
+    would remove it (the container by name, the deploy directory, the profile). So a trip whose row no longer holds the
+    slug its resources are named by is refused while anybody else's row holds it (H1)."""
+    orig = trip["orig"]
+    if orig == trip["slug"]:
+        return
+    if not SLUG.fullmatch(orig):
+        raise Refused("unsafe original slug", "unsafe_slug")
+    other = psql(f"SELECT count(*) FROM control_plane.trips WHERE slug = '{orig}' AND id <> '{trip['id']}'")
+    if other and int(other) > 0:
+        raise Refused(f"another trip now holds the slug {orig!r} that this retired trip's resources were named by; "
+                      "what is under that name is not this trip's", "slug_taken")
+
+
+def check_topology_is_this_trips(trip: dict, topo) -> None:
+    """Both callers, an LXC topology. Its data directory names the trip it was built for: by id (every trip built since the
+    id naming) or by slug (earlier trips). A directory named by ANOTHER trip's id is that trip's (H1); one named by anything
+    else is not a name this trip ever had. A slug-named one is this trip's only while nobody else holds the slug, which
+    check_slug_is_not_anothers has asked."""
+    named = str(topo.lxc.nfs_host_dir).rstrip("/").rsplit("/", 1)[-1]
+    if named == trip["id"] or named == trip["orig"]:
+        return
+    raise Refused(f"the topology's data directory is named {named!r}, which is neither this trip's id nor its slug",
+                  "topology_not_this_trip")
+
+
 def prepare(trip: dict, *, mode: str = "cli", keep_container: bool = False, settle_seconds: int = 70,
-            choice: str | None = None) -> Run:
+            choice: str | None = None, prior_steps: list | None = None) -> Run:
     """Everything that can be refused BEFORE the plan, the backup, the pin or any stop. Raises Refused; changes nothing."""
     run = Run(trip, mode=mode, keep_container=keep_container, settle_seconds=settle_seconds, choice=choice)
+    run.prior_steps = list(prior_steps or [])
     orig = trip["orig"]
+    check_slug_is_not_anothers(trip)
     run.trip_dir = DEPLOY_ROOT / "trips" / orig
     run.topology_path = run.trip_dir / "topology.yaml"
     if run.topology_path.is_file():
@@ -1368,7 +1504,19 @@ def prepare(trip: dict, *, mode: str = "cli", keep_container: bool = False, sett
             if topo.lxc.name != expected_lxc_name(orig) or not topo.public_host.startswith(f"{orig}."):
                 raise Refused(f"{run.topology_path} does not describe {orig} ({topo.lxc.name}, {topo.public_host})",
                               "topology_mismatch")
+            check_topology_is_this_trips(trip, topo)
             run.topo_vmid = str((raw.get("proxmox") or {}).get("vmid") or "")
+
+    elif mode == REQUEST and choice == "remove_all" and not _earlier_run_did(run.prior_steps, ("infra", "deploy dir")):
+        # A built trip with no topology on disk cannot say WHERE it was built, so every host step would answer "nothing to
+        # do" over a container that may be running (a deploy root that is set but wrong looks exactly like this). Unless an
+        # earlier run of this very request already took the infrastructure down, that is a failure, not an answer (H5).
+        built_jobs = psql(f"SELECT count(*) FROM control_plane.jobs WHERE trip_id = '{trip['id']}' "
+                          "AND job_type = 'provision' AND state = 'succeeded'")
+        # A trip registered by hand has no job, but only a site that is up reaches these states.
+        if (built_jobs and int(built_jobs) > 0) or trip["lifecycle_state"] in REFUSED_STATES | {"ready_private"}:
+            raise Refused("this trip was provisioned but its topology is not on this host; where it was built is unknown",
+                          "topology_missing")
 
     run.b = bridge(run.trip_dir)
     run.agents = bridge_launch_agents(run.trip_dir)
@@ -1384,14 +1532,18 @@ def prepare(trip: dict, *, mode: str = "cli", keep_container: bool = False, sett
                           f"directory ({trip_store}); removing the originals would remove the trip's data. Nothing was torn down.",
                           "document_store_overlap")
     run.originals = kept_originals(run.store)
-    if mode == "request" and choice == "delete_draft":
+    if mode == REQUEST:
+        run.store_entries = len(list(run.store.iterdir())) if run.store is not None and run.store.is_dir() else 0
+    if mode == REQUEST and choice == "delete_draft":
         # AC-24: a DRAFT is a trip that was never built, and what this trip owns on THIS host is read from the local
-        # filesystem only. A draft with no deploy directory, companion profile, bridge or original has nothing for any host
-        # step to do, and asking the companion host or the Proxmox host "is anything of it there?" is the call AC-24
-        # forbids. It is NOT done for `remove_all`: a trip that was built and is half torn down by a failed run has lost
-        # these local traces already, and a re-run that read "never built" from their absence would report every host step
-        # "nothing to do" with a gateway or a container still up. A removal asks the hosts, as the command line always did.
-        run.built = bool(run.trip_dir.is_dir() or (PROFILES / trip["profile"]).is_dir() or run.originals > 0
+        # filesystem only. A draft with no deploy directory, companion profile or bridge has nothing for any host step to do,
+        # and asking the companion host or the Proxmox host "is anything of it there?" is the call AC-24 forbids. An
+        # uploaded document is NOT a trace of a build: it is in this machine's document store, the documents step removes it
+        # without calling anything, and it must not make the run pin a gateway or ask a host. It is NOT done for
+        # `remove_all`: a trip that was built and is half torn down by a failed run has lost these local traces already,
+        # and a re-run that read "never built" from their absence would report every host step "nothing to do" with a
+        # gateway or a container still up. A removal asks the hosts, as the command line always did.
+        run.built = bool(run.trip_dir.is_dir() or (PROFILES / trip["profile"]).is_dir()
                          or run.b is not None or run.agents or run.shared_route is not None)
     return run
 
@@ -1414,13 +1566,36 @@ def check_keep_container(run: Run, state: dict | None) -> None:
         raise Refused(f"{kept_dir} already exists — one kept site per slug", "kept_dir_exists")
 
 
+def ensure_still_this_trips(run: Run) -> None:
+    """The owner's request, IMMEDIATELY before something is removed (the container, the deploy directory): ask again what
+    prepare() asked at the start. A run can be minutes long and a lease can be lost in it; the slug can be taken and a new
+    trip built under it in that time, and the name the resources were found under is then the new trip's (H1, H2)."""
+    check_slug_is_not_anothers(run.trip)
+    if run.topo is None:
+        return
+    if not run.topology_path.is_file():
+        raise Refused("the topology this run read is no longer there", "topology_missing")
+    import yaml
+    put_repo_on_path()
+    from provisioning.models import load_topology
+    raw = yaml.safe_load(run.topology_path.read_text())
+    topo = load_topology(raw)
+    if is_vm_container(topo):
+        if _client().container_info(raw, run.orig).trip_id != run.trip["id"]:
+            raise Refused("the topology on disk now describes another trip's container", "topology_mismatch")
+    else:
+        check_topology_is_this_trips(run.trip, topo)
+
+
 # ── the steps ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Each step reads what is there NOW (not what the plan saw), so a run that is repeated after a partial failure carries on
 # where the last one stopped: every step is idempotent. A step says DONE, NOTHING or FAILED and, on the request path, never
 # lets a name out in doing so.
 
 def step_backup(run: Run) -> Outcome:
-    if not run.built:
+    # A trip with uploaded originals is backed up even when nothing was ever built for it (a draft): the documents step
+    # removes them, and the backup is local (a tarball and the control plane's own rows), so it asks no host.
+    if not run.built and not run.originals:
         return Outcome(NOTHING)
     run.dest = DEPLOY_ROOT / "profile-backups" / f"teardown-{run.orig}-{run.stamp}"
     backup(run.trip, run.trip_dir, run.dest)
@@ -1446,17 +1621,27 @@ def step_pin(run: Run) -> Outcome:
 
 def step_allowlist(run: Run) -> Outcome:
     """The allowlist entry goes, and the interviewer restarts, BEFORE the profile is deleted (2026-09-11: the interviewer's
-    cron ticker recreated profiles/japan2026/ minutes after `hermes profile delete`). STEPS puts this before "profile"."""
-    if not run.built or not interviewer_allows(run.profile):
+    cron ticker recreated profiles/japan2026/ minutes after `hermes profile delete`). STEPS puts this before "profile".
+
+    On the request path a restart that fails is a FAILED step, and a re-run whose earlier record says it failed restarts the
+    interviewer again even though the entry is already gone (the file was rewritten, the interviewer never took it up)."""
+    if not run.built:
+        return Outcome(NOTHING)
+    on_list = interviewer_allows(run.profile)
+    last = _last_earlier(run.prior_steps, "allowlist") if run.mode == REQUEST else None
+    retry = not on_list and bool(last and last.get("result") == FAILED)
+    if not on_list and not retry:
         return Outcome(NOTHING)
     counts: dict = {}
-    if run.mode == "request":
+    if run.mode == REQUEST:
         try:
             counts = wait_for_quiet_interviewer(run.trip["id"], sleep=run.sleep or time.sleep,
                                                 monotonic=run.monotonic or time.monotonic, recheck=run.recheck)
         except LeaseLost:
             return Outcome(FAILED, code="lease_lost")
-    narrow_allowlist(run.profile)
+    restarted = narrow_allowlist(run.profile) if on_list else restart_interviewer()
+    if run.mode == REQUEST and restarted is False:
+        return Outcome(FAILED, counts, code="interviewer_restart_failed")
     run.say(OK, "allowlist  narrowed, interviewer restarted")
     return Outcome(DONE, counts)
 
@@ -1559,6 +1744,8 @@ def step_infra(run: Run) -> Outcome:
                 f"site answers on http://{site_host}:{site_port}/ = {answers}")
         return Outcome(DONE if ok else FAILED, code=None if ok else "infra_not_gone")
     if run.cinfo is not None:
+        if run.mode == REQUEST:
+            ensure_still_this_trips(run)
         try:
             answer = run.container.remove(run.trip["id"], orig)
         except _client().worker_module().TripContainerError as exc:
@@ -1575,6 +1762,11 @@ def step_infra(run: Run) -> Outcome:
         else:
             run.say(QUIET, "store      KINERARY_NFS_ROOT is not set here: not checked")
         return Outcome(DONE if answer.get("removed") else NOTHING, {"container_removed": 1 if answer.get("removed") else 0})
+    if run.mode == REQUEST:
+        # The moment of deletion, not the start of the run: the container that answers to this name NOW is this trip's
+        # (its vmid is the topology's) and the name is still this trip's to remove (H2).
+        ensure_still_this_trips(run)
+        check_live_infra(run, infra_state(run.prov, topo))
     delete_public_names(run.prov, topo)
     run.prov.proxmox.delete(topo.lxc)
     after = infra_state(run.prov, topo)
@@ -1588,9 +1780,15 @@ def step_group_notice(run: Run) -> Outcome:
     nothing to WhatsApp. A send that fails is logged (its class, never the chat or the token) and does not stop the close:
     the family's group hearing about it is not worth leaving the trip half removed.
 
-    A re-run after a failure BETWEEN this step and the database commit sends the line again, because the groups are still
-    open then; one repeat is the cost of not recording the send in a table nobody else reads."""
+    A re-run after a failure BETWEEN this step and the database commit would send the line again, because the groups are
+    still open then; the request row's `steps` (the worker appends each run's) says whether one did, and then it does not."""
     trip_id = run.trip["id"]
+    if any(_count(e, "sent") >= 1 for e in run.prior_steps if isinstance(e, dict) and e.get("name") == "group notice"
+           and e.get("result") == DONE):
+        # The request row's own record says a run already sent it. The counts do not say WHICH groups got it, so a run that
+        # reached some of them is not repeated for the rest: one line twice to a family is worse than one that did not
+        # arrive (it is logged, and the groups close with the trip either way).
+        return Outcome(NOTHING, {"already_sent": 1})
     groups = open_telegram_groups(trip_id)
     if not groups:
         return Outcome(NOTHING)
@@ -1617,16 +1815,30 @@ def step_database(run: Run) -> Outcome:
     trip = run.trip
     needed = (trip["open_bindings"] > 0 or trip["live_group_tokens"] > 0 or trip.get("live_whatsapp_codes", 0) > 0
               or not trip["slug"].startswith("retired-"))
-    new_slug = retire_in_db(trip, request_driven=run.mode == "request")
+    new_slug = retire_in_db(trip)
     run.say(OK, f"database   bindings closed, slug -> {new_slug}")
     return Outcome(DONE if needed else NOTHING,
                    {"bindings": trip["open_bindings"], "group_tokens": trip["live_group_tokens"],
                     "whatsapp_codes": trip.get("live_whatsapp_codes", 0)})
 
 
+def step_telegram_links(run: Run) -> Outcome:
+    """The owner's request only: the Telegram links of the trip's people end, and the sessions they minted. A step and a
+    transaction of their own, after "database" (see REVOKE_TELEGRAM_LINKS for why it is not in that transaction)."""
+    counts = revoke_telegram_links(run.trip["id"])
+    changed = any(counts.values())
+    return Outcome(DONE if changed else NOTHING, counts)
+
+
 def step_documents(run: Run) -> Outcome:
     originals, store = run.originals, run.store
-    if not originals:
+    if run.mode == REQUEST:
+        # What `originals` does not count: hidden files and subfolders. A directory that is left behind with them in it is a
+        # "nothing to do" that is not true, so the request path takes the whole directory, and says how much was not an
+        # original (counts only).
+        if store is None or not store.is_dir():
+            return Outcome(NOTHING)
+    elif not originals:
         return Outcome(NOTHING)
     # Rows first, bytes second. If removing the files fails halfway, the
     # registry already says the bytes are not kept and the leftovers are
@@ -1638,13 +1850,18 @@ def step_documents(run: Run) -> Outcome:
              f"stored_at = NULL WHERE trip_id = '{run.trip['id']}' AND ingest_state = 'stored'")
     shutil.rmtree(store)
     gone = not store.exists()
-    run.say(OK if gone else BAD,
-            f"documents  {originals} original(s) {'removed' if gone else 'NOT fully removed'} — archived in {run.dest.name}")
-    return Outcome(DONE if gone else FAILED, {"originals": originals}, code=None if gone else "documents_not_removed")
+    counts = {"originals": originals}
+    if run.mode == REQUEST:
+        counts["other_entries"] = max(0, run.store_entries - originals)
+    archived = f" — archived in {run.dest.name}" if run.dest else ""
+    run.say(OK if gone else BAD, f"documents  {originals} original(s) {'removed' if gone else 'NOT fully removed'}{archived}")
+    return Outcome(DONE if gone else FAILED, counts, code=None if gone else "documents_not_removed")
 
 
 def step_deploy_dir(run: Run) -> Outcome:
     trip_dir, orig = run.trip_dir, run.orig
+    if run.mode == REQUEST and trip_dir.is_dir():
+        ensure_still_this_trips(run)       # immediately before the directory moves: it is still this trip's to move
     if trip_dir.is_dir() and run.kept:
         import yaml
         kept_dir = DEPLOY_ROOT / "trips" / run.kept["name"]
@@ -1667,6 +1884,10 @@ def step_profile(run: Run) -> Outcome:
     home = PROFILES / profile
     if not home.is_dir():
         return Outcome(NOTHING)
+    if run.mode == REQUEST:
+        # Immediately before it is deleted: no other trip's open chat or live row names this profile NOW (H2, H4).
+        check_slug_is_not_anothers(run.trip)
+        check_profile_not_shared(run.trip)
 
     def _delete_profile() -> None:
         subprocess.run([hermes(), "profile", "delete", "-y", profile], capture_output=True, text=True,
@@ -1724,8 +1945,11 @@ CLI, REQUEST = "cli", "request"
 #:   - "group notice" before "database": the line goes to a group while the group is still bound; the database step closes it.
 #:   - "database" revokes group-binding tokens and WhatsApp codes BEFORE it closes bindings and renames the slug: that is
 #:     DB_ORDER, which the one transaction is built from (#175, #387, #661).
+#:   - "telegram links" after "database", in a transaction of its own: inside the database transaction it deadlocked with a
+#:     member's removal and an invite redemption (H3). The links stay live a moment longer than the bindings; nothing reads
+#:     them for a retired trip.
 #:   - "confirm down" last: nothing above may have let a gateway come back.
-#: "group notice" exists only on the owner's request path; the operator's command never sends one.
+#: "group notice" and "telegram links" exist only on the owner's request path; the operator's command never runs them.
 STEPS: tuple[Step, ...] = (
     Step("backup", step_backup, (CLI, REQUEST)),
     Step("pin", step_pin, (CLI, REQUEST)),
@@ -1736,6 +1960,7 @@ STEPS: tuple[Step, ...] = (
     Step("infra", step_infra, (CLI, REQUEST)),
     Step("group notice", step_group_notice, (REQUEST,)),
     Step("database", step_database, (CLI, REQUEST)),
+    Step("telegram links", step_telegram_links, (REQUEST,)),
     Step("documents", step_documents, (CLI, REQUEST)),
     Step("deploy dir", step_deploy_dir, (CLI, REQUEST)),
     Step("profile", step_profile, (CLI, REQUEST)),
@@ -1750,6 +1975,8 @@ def _now() -> str:
 def _exception_code(exc: BaseException) -> str:
     if isinstance(exc, Refused):
         return exc.code
+    if isinstance(exc, ProbeFailed):
+        return "host_probe_failed"
     name = type(exc).__name__
     return f"exception:{name}" if re.fullmatch(r"[A-Za-z0-9_]{1,64}", name) else "exception"
 
@@ -1762,6 +1989,15 @@ class Execution:
         self.steps: list = []
         self.failed_step: str | None = None
         self.abort: str | None = None
+
+
+def _request_still_valid(run: Run) -> bool:
+    if run.recheck is None:
+        return False
+    try:
+        return bool(run.recheck())
+    except Exception:  # noqa: BLE001 — a database that cannot be asked is not a yes
+        return False
 
 
 def execute(run: Run, *, catch: bool = False) -> Execution:
@@ -1777,7 +2013,14 @@ def execute(run: Run, *, catch: bool = False) -> Execution:
         if run.mode not in step.modes:
             continue
         try:
-            outcome = step.run(run)
+            if run.mode == REQUEST and not _request_still_valid(run):
+                # BEFORE EVERY STEP, not once at the start: the lease, the request's state, its owner and its confirmation
+                # are asked again each time (H2). A run that outlives its lease, or whose request was put on hold, stops
+                # here with a fixed code and nothing of the next step done. No recheck given is the same as "no".
+                outcome = Outcome(FAILED, code="request_not_valid")
+                log(f"step {step.name!r} not started: the request is no longer valid")
+            else:
+                outcome = step.run(run)
         except Exception as exc:  # noqa: BLE001
             if not catch:
                 raise
@@ -1800,21 +2043,67 @@ def execute(run: Run, *, catch: bool = False) -> Execution:
     return done
 
 
-def run_request(trip_id: str, choice: str, *, send_telegram: Callable[[str, str], None] | None = None,
-                recheck: Callable[[], bool] | None = None, sleep: Callable[[float], None] | None = None,
-                monotonic: Callable[[], float] | None = None) -> Execution:
+#: Settings that name a path the request path reads or writes. Each, when set, is an absolute path with no `..` and no
+#: control character: a value that is not is refused, not normalised.
+PATH_SETTINGS = ("KINERARY_TELEGRAM_TOKEN_FILE", "KINERARY_TEARDOWN_LOCK_DIR", "DOCUMENT_STORE_DIR", "KINERARY_NFS_ROOT",
+                 "KINERARY_SHARED_BRIDGE_ROUTES_DIR")
+
+
+def clean_path(value: str) -> bool:
+    return bool(re.fullmatch(r"/[^\x00-\x1f\x7f]*", value)) and ".." not in value.split("/")
+
+
+def check_path_settings() -> None:
+    for name in PATH_SETTINGS:
+        value = os.environ.get(name, "")
+        if value and not clean_path(value):
+            raise Refused(f"{name} is not an absolute path without '..'", "env_malformed")
+
+
+@contextlib.contextmanager
+def request_lock(trip_id: str):
+    """ONE run of a trip's teardown at a time on this host, for the whole run (H2): an exclusive, non-blocking lock on a file
+    per trip. A second run - the same request claimed again after a lease ran out, or two requests for one trip - is refused
+    `already_running` instead of racing the first one's removals. The kernel drops the lock when the process ends, however
+    it ends. The directory is KINERARY_TEARDOWN_LOCK_DIR, else under the deploy root."""
+    if not TRIP_ID.fullmatch(trip_id):
+        raise Refused("unsafe trip id", "unsafe_trip_id")
+    configured = os.environ.get("KINERARY_TEARDOWN_LOCK_DIR", "").strip()
+    directory = Path(configured) if configured else DEPLOY_ROOT / ".teardown-locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / f"{trip_id}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("another run of this trip's teardown is in progress", "already_running") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_request(trip_id: str, choice: str, *, prior_steps: list | None = None,
+                send_telegram: Callable[[str, str], None] | None = None, recheck: Callable[[], bool] | None = None,
+                sleep: Callable[[float], None] | None = None, monotonic: Callable[[], float] | None = None) -> Execution:
     """The owner's confirmed deletion request, run. The caller (scripts/trip-teardown-host.py) has ALREADY checked the
     request row against the database; the one thing this lifts is REFUSED_STATES, for this trip only. Raises Refused for
     everything that protects another trip or this host (before any step), and returns what each step said.
 
+    `recheck` is asked before every step (see execute), and `prior_steps` is the request row's own record of the steps of
+    earlier runs: a re-run reads it to know whether the notice went out, whether the infrastructure is already down and
+    whether an interviewer restart is still owed.
+
     Not here, on purpose: renaming the store directory (`retire-store`) and the purge are slice S3, and the backup's
     purge-pending directory goes with them. There is no step for them, not a stub that reports success."""
-    trip = resolve(trip_id, lift_refused_states=True)
-    run = prepare(trip, mode=REQUEST, choice=choice)
-    run.send_telegram, run.recheck, run.sleep, run.monotonic = send_telegram, recheck, sleep, monotonic
-    if run.topo and run.cinfo is None:
-        check_live_infra(run, infra_state(run.prov, run.topo))
-    return execute(run, catch=True)
+    load_provisioning_env()
+    check_path_settings()
+    with request_lock(trip_id), strict_probes():
+        trip = resolve(trip_id, lift_refused_states=True, request_driven=True)
+        run = prepare(trip, mode=REQUEST, choice=choice, prior_steps=prior_steps)
+        run.send_telegram, run.recheck, run.sleep, run.monotonic = send_telegram, recheck, sleep, monotonic
+        if run.topo and run.cinfo is None:
+            check_live_infra(run, infra_state(run.prov, run.topo))
+        return execute(run, catch=True)
 
 
 # ── the operator's command ────────────────────────────────────────────────────────────────────────────────────────────

@@ -60,14 +60,16 @@ OPEN = {"id": RID, "trip_id": TID, "choice": "remove_all", "state": "closing", "
 class FakeDb:
     """psql, answering the statements the forced command and the teardown module ask, and recording every one."""
 
-    def __init__(self, *, request=None, lifecycle="ready_private", slug="sentinel-slug-zq9", bound="", shared=0,
+    def __init__(self, *, request=None, lifecycle="provisioning_approved", slug="sentinel-slug-zq9", bound="", shared=0,
                  bindings=1, tokens=0, codes=0, groups=(), language="en", busy=(), pin_error=None, no_request=False,
-                 trip_id=TID):
+                 trip_id=TID, links=(0, 0, 0), links_error=None, profile_named=0, slug_held=0, job_succeeded=0, hermes_profile=""):
         self.request = None if no_request else {**OPEN, "trip_id": trip_id, **(request or {})}
         self.trip = {"id": trip_id, "slug": slug, "lifecycle_state": lifecycle}
         self.bound, self.shared, self.bindings, self.tokens, self.codes = bound, shared, bindings, tokens, codes
         self.groups, self.language, self.busy = list(groups), language, list(busy)
         self.pin_error = pin_error
+        self.links, self.links_error = links, links_error
+        self.profile_named, self.slug_held, self.job_succeeded, self.hermes_profile = profile_named, slug_held, job_succeeded, hermes_profile
         self.sql: list[str] = []
         self.events: list[str] = []
 
@@ -77,10 +79,23 @@ class FakeDb:
             return json.dumps(self.request) if self.request else ""
         if sql.startswith("SELECT row_to_json(t) FROM (SELECT id, slug, lifecycle_state"):
             return json.dumps(self.trip)
+        if sql.startswith("SELECT hermes_profile FROM control_plane.trips WHERE id"):
+            return self.hermes_profile
         if sql.startswith("SELECT hermes_profile FROM control_plane.telegram_chat_bindings WHERE trip_id"):
             return self.bound
+        if "FROM control_plane.trips WHERE hermes_profile =" in sql:
+            return str(self.profile_named)
         if "WHERE hermes_profile =" in sql:
             return str(self.shared)
+        if "FROM control_plane.trips WHERE slug = " in sql and "id <>" in sql:
+            return str(self.slug_held)
+        if "FROM control_plane.jobs WHERE trip_id" in sql and "state = 'succeeded'" in sql:
+            return str(self.job_succeeded)
+        if sql.startswith("BEGIN;\nSELECT count(*) FROM (SELECT id FROM control_plane.telegram_organizer_trip_links"):
+            if self.links_error:
+                raise RuntimeError("psql failed: " + self.links_error)
+            self.events.append("telegram links")
+            return f"BEGIN\n0\n0\nUPDATE 0\n{self.links[0]}|{self.links[1]}|{self.links[2]}\nCOMMIT"
         if "FROM control_plane.telegram_chat_bindings WHERE trip_id" in sql and "closed_at IS NULL" in sql and "count(*)" in sql:
             return str(self.bindings)
         if "telegram_group_binding_tokens" in sql and "count(*)" in sql:
@@ -406,7 +421,7 @@ class TheAnswer(HostCase):
         # the order the module runs, observed: the allowlist before the profile, the pin before both
         self.assertLess(events.index("pin"), events.index("allowlist"))
         self.assertLess(events.index("allowlist"), events.index("profile"))
-        self.assertEqual(db.events, ["database"])
+        self.assertEqual(db.events, ["database", "telegram links"])
 
     def test_the_answer_and_the_log_hold_no_name_a_path_a_chat_or_a_secret(self):
         events, db = self.built(groups=[SENTINELS["chat"]])
@@ -484,9 +499,9 @@ class NeverBuilt(HostCase):
         db = FakeDb(request={"choice": "delete_draft"}, bindings=2, tokens=1)
         result = self.invoke(db=db)
         self.assertEqual(result.steps["database"]["result"], "done")
-        self.assertEqual(db.events, ["database"])
-        tx = [s for s in db.sql if s.startswith("BEGIN;")][0]
-        self.assertIn("telegram_organizer_trip_links", tx)
+        self.assertEqual(db.events, ["database", "telegram links"])
+        tx = [s for s in db.sql if s.startswith("BEGIN;\n") and "SET slug" in s][0]
+        self.assertNotIn("telegram_organizer_trip_links", tx, "the links are a step of their own, not in this transaction")
         self.assertIn("SET slug = 'retired-sentinel-slug-zq9-", tx)
 
     def test_run_again_after_it_finished_everything_is_nothing_to_do(self):
@@ -528,7 +543,7 @@ LXC_RAW = {
     "proxmox": {"node": "pve", "vmid": "205", "lxc": {
         "name": "trip-japan-2026", "template": "t", "storage": "s", "cores": 2, "memory_mb": 1024, "disk_gb": 8,
         "bridge": "vmbr0", "ipv4": "192.0.2.210/24", "gateway": "192.0.2.1", "nameserver": "192.0.2.2",
-        "nfs_host_dir": "/mnt/pve/nfs/trip_9f2c11aa4d", "nfs_mount_path": "/nfs/trip_9f2c11aa4d"}},
+        "nfs_host_dir": f"/mnt/pve/nfs/{TID}", "nfs_mount_path": f"/nfs/{TID}"}},
     "npm": {"hostname": "japan-2026.example.invalid", "forward_host": "192.0.2.210", "forward_port": 8080},
     "cloudflare": {"tunnel_id": "t", "hostname": "japan-2026.example.invalid", "service": "http://127.0.0.1:8080"},
 }
@@ -747,7 +762,7 @@ class GroupNotice(HostCase):
                 result, sent, events = self.run_notice(language=language)
                 self.assertEqual(result.code, 0)
                 self.assertEqual(sent, [(g, expected) for g in self.GROUPS])
-                self.assertEqual(events, ["send", "send", "database"], "both lines went before the transaction that closes the bindings")
+                self.assertEqual(events, ["send", "send", "database", "telegram links"], "both lines went before the transaction that closes the bindings, and the links end after it")
                 self.assertEqual(result.steps["group notice"]["counts"], {"groups": 2, "sent": 2, "failed": 0})
 
     def test_the_texts_are_the_owners_words(self):
@@ -855,27 +870,37 @@ class GroupNotice(HostCase):
 # ── the Telegram links and the database step's SQL ────────────────────────────────────────────────────────────────────────
 
 class LinksAreRevokedInTheOneTransaction(unittest.TestCase):
-    def transaction(self, *, request_driven):
+    def transaction(self):
         seen = []
         with mock.patch.object(tm, "psql", lambda sql: seen.append(sql) or "0"):
-            tm.retire_in_db({"id": TID, "slug": "japan-2026", "orig": "japan-2026"}, request_driven=request_driven)
+            tm.retire_in_db({"id": TID, "slug": "japan-2026", "orig": "japan-2026"})
         return [s for s in seen if s.startswith("BEGIN;")][0], seen
 
-    def test_the_owners_request_revokes_both_link_kinds_and_ends_their_sessions_in_the_same_transaction(self):
-        tx, seen = self.transaction(request_driven=True)
-        self.assertEqual(len([s for s in seen if s.startswith("BEGIN;")]), 1, "one transaction")
+    def test_the_owners_request_revokes_both_link_kinds_and_ends_their_sessions_in_a_transaction_of_their_own(self):
+        seen = []
+        with mock.patch.object(tm, "psql", lambda sql: seen.append(sql) or "0|0|0"):
+            counts = tm.revoke_telegram_links(TID)
+        self.assertEqual(counts, {"organizer_links": 0, "member_links": 0, "sessions": 0})
+        tx = seen[0]
         for snippet in ("UPDATE control_plane.telegram_organizer_trip_links", "UPDATE control_plane.telegram_member_links",
-                        "UPDATE control_plane.web_sessions", "telegram_link_id IN ("):
+                        "UPDATE control_plane.web_sessions", "telegram_link_id IN (", "ORDER BY id FOR UPDATE"):
             self.assertIn(snippet, tx)
-        self.assertLess(tx.index("telegram_group_binding_tokens SET"), tx.index("telegram_organizer_trip_links"))
-        self.assertLess(tx.index("chat_binding_codes SET"), tx.index("telegram_organizer_trip_links"))
-        self.assertLess(tx.index("web_sessions"), tx.index("closed_reason = 'trip_destroyed'"))
-        self.assertLess(tx.index("telegram_member_links"), tx.index("UPDATE control_plane.trips"))
+        self.assertNotIn("control_plane.trips ", tx.replace("telegram_organizer_trip_links", "").replace("trip_id", ""),
+                         "the link transaction never writes `trips`: that edge is what deadlocked")
+        self.assertNotIn("UPDATE control_plane.trips", tx)
+        self.assertLess(tx.index("FOR UPDATE"), tx.index("UPDATE control_plane.telegram_organizer_trip_links"),
+                        "the rows are locked in id order BEFORE any is written")
 
-    def test_the_operators_command_does_not_touch_them(self):
-        tx, _seen = self.transaction(request_driven=False)
+    def test_neither_transaction_holds_the_other(self):
+        db, tx = self.transaction()[1], self.transaction()[0]
+        self.assertEqual(len([s for s in db if s.startswith("BEGIN;")]), 1, "the database step is still one transaction")
         for snippet in ("telegram_organizer_trip_links", "telegram_member_links", "web_sessions"):
             self.assertNotIn(snippet, tx)
+        self.assertNotIn("revoke_telegram_links", tm.DB_ORDER)
+
+    def test_a_link_revoke_that_says_nothing_is_a_failure_not_a_zero(self):
+        with mock.patch.object(tm, "psql", lambda sql: "BEGIN\nCOMMIT"), self.assertRaises(RuntimeError):
+            tm.revoke_telegram_links(TID)
 
     def test_the_reason_is_one_both_tables_already_allow(self):
         self.assertIn("revoked_reason = 'membership_ended'", tm.REVOKE_TELEGRAM_LINKS)
@@ -921,7 +946,12 @@ class AgainstPostgres(HostCase):
     def real_psql(self, sql):
         try:
             cur = self.conn.execute(sql)
-            rows = cur.fetchall() if cur.description else []
+            rows = []
+            while True:           # a multi-statement script has one result set per statement, as psql prints them all
+                if cur.description:
+                    rows.extend(cur.fetchall())
+                if not cur.nextset():
+                    break
         except Exception as exc:
             with contextlib.suppress(Exception):
                 self.conn.execute("ROLLBACK")
@@ -1093,6 +1123,7 @@ class AgainstPostgres(HostCase):
         self.assertEqual(events, [("-1001111111111", tm.GROUP_NOTICE[("remove", "he")], True),
                                   ("-1002222222222", tm.GROUP_NOTICE[("remove", "he")], True)])
         self.assertEqual(result.steps["group notice"]["counts"], {"groups": 2, "sent": 2, "failed": 0})
+        self.assertEqual(result.steps["telegram links"]["counts"], {"organizer_links": 1, "member_links": 1, "sessions": 2})
         # AC-15: every binding of the trip closed with its address cleared, the other trip's untouched
         self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = %s AND closed_at IS NULL", TID), 0)
         self.assertEqual(self.count("SELECT count(DISTINCT closed_reason) FROM control_plane.telegram_chat_bindings WHERE trip_id = %s", TID), 1)
@@ -1142,6 +1173,92 @@ class AgainstPostgres(HostCase):
         result, _ = self.real_run()
         self.assertRefused(result, "profile_protected")
 
+    def test_another_live_trips_own_row_naming_the_profile_is_refused_and_a_retired_ones_is_not(self):
+        # its binding closed when it switched chats; the row still names the profile (H4)
+        self.conn.execute("UPDATE control_plane.trips SET hermes_profile = 'sentinelslugzq9' WHERE id = 'trip_otherother1'")
+        result, _ = self.real_run()
+        self.assertRefused(result, "profile_shared")
+        self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = %s AND closed_at IS NULL", TID), 5)
+        self.conn.execute("UPDATE control_plane.trips SET slug = 'retired-other-20261201' WHERE id = 'trip_otherother1'")
+        result, _ = self.real_run(sender=lambda: (lambda c, t: None))
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_the_trips_own_profile_name_is_read_from_its_row_by_the_real_query(self):
+        self.conn.execute("UPDATE control_plane.trips SET hermes_profile = 'the-real-profile' WHERE id = %s", (TID,))
+        with mock.patch.object(tm, "psql", self.real_psql):
+            self.assertEqual(tm.resolve(TID, lift_refused_states=True, request_driven=True)["profile"], "the-real-profile")
+            self.assertEqual(tm.resolve(TID, lift_refused_states=True)["profile"], "sentinelslugzq9")
+
+    def test_a_trip_with_a_succeeded_provision_job_and_no_topology_is_refused_by_the_real_query(self):
+        self.conn.execute("UPDATE control_plane.trip_deletion_requests SET choice = 'remove_all'")
+        self.conn.execute("INSERT INTO control_plane.plans (id, trip_id, kind, digest, status) VALUES "
+                          "('plan_abcdefgh12', %s, 'provision', %s, 'executed')", (TID, "sha256:" + "a" * 64))
+        self.conn.execute("INSERT INTO control_plane.jobs (id, trip_id, plan_id, job_type, idempotency_key, correlation_id, state) "
+                          "VALUES ('job_abcdefgh12', %s, 'plan_abcdefgh12', 'provision', 'k', 'corr_abcdefgh12', 'succeeded')", (TID,))
+        result, _ = self.real_run()
+        self.assertRefused(result, "topology_missing")
+
+    # ── H3: the link revoke against the two live writers it deadlocked with, one connection each ──────────────────────────
+
+    def race(self, b_first, b_second):
+        """B takes `b_first` and keeps its transaction open; the whole request runs (A); B then asks for `b_second`. In the
+        order the review found, the teardown held the link rows and then wanted `trips`, B held a share of `trips` and then
+        wanted the link rows: a deadlock, and one of the two died. Both must now commit."""
+        import threading
+        import time
+        other = psycopg.connect(_db_url())
+        out: dict = {}
+        for q in b_first:
+            other.execute(q)
+
+        def b():
+            try:
+                time.sleep(0.7)
+                for q in b_second:
+                    other.execute(q)
+                other.commit()
+                out["other"] = "committed"
+            except Exception as exc:  # noqa: BLE001
+                other.rollback()
+                out["other"] = type(exc).__name__
+        thread = threading.Thread(target=b)
+        thread.start()
+        try:
+            result, _ = self.real_run(sender=lambda: (lambda c, t: None))
+        finally:
+            thread.join(60)
+            other.close()
+        return result, out
+
+    def test_a_members_removal_that_records_the_username_does_not_deadlock_with_the_close(self):
+        # removeMember: the username row's foreign key shares `trips`, then the membership-end trigger revokes the member's links
+        result, out = self.race(
+            [f"SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = '{TID}' AND status = 'active' ORDER BY id FOR UPDATE",
+             f"INSERT INTO control_plane.trip_removed_usernames (trip_id, runtime_username) VALUES ('{TID}', 'mm')"],
+            [f"UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = '{TID}' AND user_id = 'user_member001'"])
+        self.assertEqual(out, {"other": "committed"}, "the removal was not the deadlock's victim")
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual(result.steps["telegram links"]["result"], "done")
+        self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_member_links WHERE trip_id = %s AND revoked_at IS NULL", TID), 0)
+
+    def test_an_invite_redemption_does_not_deadlock_with_the_close(self):
+        # redeem: a membership insert shares `trips`, then the trip-password change revokes the member links
+        self.conn.execute("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) "
+                          "VALUES ('user_member001', %s, 'mm', repeat('h', 40))", (TID,))
+        self.conn.execute("INSERT INTO control_plane.users (id, status, display_name) VALUES ('user_joiner001', 'active', 'j')")
+        result, out = self.race(
+            [f"INSERT INTO control_plane.trip_memberships (id, trip_id, user_id, role, status) VALUES ('mem_joiner0001', '{TID}', 'user_joiner001', 'member', 'active')"],
+            [f"UPDATE control_plane.web_password_credentials SET password_hash = repeat('k', 40) WHERE trip_id = '{TID}'"])
+        self.assertEqual(out, {"other": "committed"}, "the redemption was not the deadlock's victim")
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_the_link_step_alone_runs_against_the_real_schema_and_counts_what_it_changed(self):
+        with mock.patch.object(tm, "psql", self.real_psql):
+            first = tm.revoke_telegram_links(TID)
+            second = tm.revoke_telegram_links(TID)
+        self.assertEqual(first, {"organizer_links": 1, "member_links": 1, "sessions": 2})
+        self.assertEqual(second, {"organizer_links": 0, "member_links": 0, "sessions": 0}, "idempotent: nothing left to end")
+
     def test_the_command_lines_refusal_of_a_past_ready_private_trip_holds_against_the_real_schema(self):
         with mock.patch.object(tm, "psql", self.real_psql), self.assertRaises(tm.Refused) as ctx:
             tm.resolve(TID)
@@ -1151,7 +1268,7 @@ class AgainstPostgres(HostCase):
 
     def test_the_command_lines_own_transaction_runs_against_the_real_schema_and_leaves_the_links_alone(self):
         with mock.patch.object(tm, "psql", self.real_psql):
-            tm.retire_in_db(tm.resolve(TID, lift_refused_states=True), request_driven=False)
+            tm.retire_in_db(tm.resolve(TID, lift_refused_states=True))
         self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_organizer_trip_links WHERE trip_id = %s AND revoked_at IS NULL", TID), 1)
         self.assertEqual(self.count("SELECT count(*) FROM control_plane.web_sessions WHERE revoked_at IS NOT NULL"), 0)
         self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = %s AND closed_at IS NULL", TID), 0)

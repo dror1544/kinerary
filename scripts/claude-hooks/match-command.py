@@ -329,14 +329,43 @@ EXECUTE_TOOL_LINE = re.compile(
     r'(?:teardown-trip|trip-route|relay-rekey)\.py\b[^\n;&|]*--execute\b', re.I)
 
 
+# The owner's deletion request runs scripts/trip-teardown-host.py, the forced command that tears a trip down. It has no
+# --execute: it is the execute, so ANY run of it counts, not one that carries a flag. A RUN, not a mention: the script as the
+# program (directly, or behind sudo / env / python / timeout / uv run), at a command position or as the payload of ssh or
+# `sh -c`. `cat`, `grep`, `git add` and its test file (test_trip_teardown_host.py, underscores) are not runs.
+HOST_TEARDOWN_TOOL = re.compile(r'(?:^|/)trip-teardown-host\.py$', re.I)
+HOST_TEARDOWN_LINE = re.compile(
+    CMDPOS + r'(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:python3?|bash|sh)(?:\s+-\S+)*\s+)?'
+    r'\S*trip-teardown-host\.py\b', re.I)
+_LAUNCHERS = {"python", "bash", "sh", "zsh", "uv", "run", "env", "timeout", "nice", "nohup", "exec", "command"}
+
+
+def _runs_host_teardown(words):
+    i = _command_start(words)
+    while i < len(words):
+        word = words[i]
+        if HOST_TEARDOWN_TOOL.search(word):
+            return True
+        base = word.rsplit("/", 1)[-1]
+        if (base in _LAUNCHERS or re.fullmatch(r'python3(?:\.\d+)?', base) or word.startswith("-")
+                or re.fullmatch(r'\d+[smhd]?', word) or re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', word)):
+            i += 1
+            continue
+        return False
+    return False
+
+
 def execute_tool_hit(raw, depth=0):
     joined = raw.replace("\\\n", " ")
-    if EXECUTE_TOOL_LINE.search(joined):
+    if EXECUTE_TOOL_LINE.search(joined) or HOST_TEARDOWN_LINE.search(joined):
         return True
     statements = _statements(joined, comments=False)
     if statements is None:
-        return bool(re.search(r'(?:teardown-trip|trip-route|relay-rekey)\.py\b[^\n]*--e', joined, re.I))
+        return bool(re.search(r'(?:teardown-trip|trip-route|relay-rekey)\.py\b[^\n]*--e', joined, re.I)
+                    or re.search(r'trip-teardown-host\.py', joined, re.I))
     for words in statements:
+        if _runs_host_teardown(words):
+            return True
         for i, word in enumerate(words):
             if EXECUTE_TOOLS.search(word) and any(_is_execute_flag(w) for w in words[i + 1:]):
                 return True

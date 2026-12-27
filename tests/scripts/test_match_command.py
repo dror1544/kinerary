@@ -599,6 +599,24 @@ class DeployClass(unittest.TestCase):
             self.assertEqual("deploy", classify(command), command)
             self.assertEqual("asks", deploy_class(command), command)
 
+    def test_the_owners_deletion_request_command_asks_on_any_run(self):
+        # scripts/trip-teardown-host.py has no --execute: it is the execute, so every run of it is a deletion.
+        for command in ("scripts/trip-teardown-host.py", "python3 scripts/trip-teardown-host.py",
+                        "sudo -n /opt/x/scripts/trip-teardown-host.py", "echo '{}' | scripts/trip-teardown-host.py",
+                        "ssh h scripts/trip-teardown-host.py", "ssh h 'sudo -n scripts/trip-teardown-host.py'",
+                        "bash -c 'timeout 9 python3.12 scripts/trip-teardown-host.py'",
+                        "KINERARY_X=1 uv run scripts/trip-teardown-host.py",
+                        "kinerary-deploy/trips/a/deploy.sh && scripts/trip-teardown-host.py"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_reading_or_testing_the_deletion_request_command_is_not_a_run(self):
+        for command in ("cat scripts/trip-teardown-host.py", "grep -n x scripts/trip-teardown-host.py",
+                        "git add scripts/trip-teardown-host.py", "ls scripts | grep trip-teardown-host",
+                        "python3 -m unittest tests/scripts/test_trip_teardown_host.py",
+                        "python3 -m py_compile scripts/trip-teardown-host.py"):
+            self.assertEqual("none", classify(command), command)
+
     def test_every_deploy_is_classified_as_before(self):
         for command in ("npm run feature -- set a on --all", "npm run feature -- set a on --all --live"):
             self.assertEqual("none" if "--live" not in command else "deploy", classify(command), command)

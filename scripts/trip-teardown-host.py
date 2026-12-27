@@ -21,6 +21,11 @@ believed beyond its shape. Like the other forced commands (trip-container-host.s
       * it was made by this trip's OWNER (an active owner membership with dashboard access);
       * the trip carries the deletion mark (so nothing starts building it), and no provision job is in any state but a
         finished one (succeeded, failed, cancelled): a state this command does not know counts as a build in flight.
+  - The request is asked about AGAIN before every step (still claimed by the same worker, lease live, in its state,
+    confirmed, owner's, marked, no build): a run that outlives its lease, or whose request was put on hold, stops with the
+    code `request_not_valid` before the next step. One run per trip at a time on this host (a non-blocking file lock): a
+    second is refused `already_running`. What a step is about to remove (the container, the deploy directory, the profile)
+    is checked to be this trip's immediately before, not only at the start.
   - Only this command lifts `REFUSED_STATES` (a trip past ready_private), and only for the trip of the request that passed
     the checks above. The two refusals that protect ANOTHER trip stay: a profile another trip's open chat binding names,
     and a protected profile (AC-22).
@@ -36,9 +41,16 @@ Only the phase "close" is implemented. "snapshot", "freeze", "purge" and "restor
 (S3, S4, S7) exist; none of them is a stub that reports success.
 
 Input:   {"request_id": "tdr_...", "trip_id": "trip_...", "phase": "close"}
-Install: like the other forced commands: a user of its own, this script and trip_teardown.py side by side and root-owned,
-         a sudoers line, and `restrict,command=` in that user's authorized_keys. The wrapper (deployment's) sets the
-         variables in REQUIRED_ENV and, for the group notice, KINERARY_TELEGRAM_TOKEN_FILE.
+Install: like the other forced commands: a user of its own, a sudoers line, and `restrict,command=` in that user's
+         authorized_keys. Everything this command runs or reads as code is ROOT-OWNED and not writable by the user that
+         calls it, because the command runs as root and loads it by path:
+           scripts/trip-teardown-host.py, scripts/trip_teardown.py and scripts/protected-profiles.txt (side by side);
+           scripts/trip_container_client.py (a vm-container trip's remove verb);
+           provisioning/ and the worker package (control-plane/worker/control_plane_worker/), which an LXC trip's
+           provisioner is imported from, with PyYAML in the interpreter that runs it.
+         The wrapper (the deployment's) sets the variables in REQUIRED_ENV; for the group notice
+         KINERARY_TELEGRAM_TOKEN_FILE (a root-readable file holding the bare bot token); optionally
+         KINERARY_TEARDOWN_LOCK_DIR (a root-owned directory for the one-run-per-trip locks; default: under the deploy root).
 """
 from __future__ import annotations
 
@@ -108,10 +120,20 @@ def _teardown():
     return sys.modules["trip_teardown"]
 
 
+#: Optional settings that name a path. When one is set it is held to the same rule as the required ones: absolute, no `..`.
+OPTIONAL_PATHS = ("KINERARY_TELEGRAM_TOKEN_FILE", "KINERARY_TEARDOWN_LOCK_DIR", "DOCUMENT_STORE_DIR", "KINERARY_NFS_ROOT",
+                  "KINERARY_SHARED_BRIDGE_ROUTES_DIR")
+
+
 def check_environment() -> None:
     for name, shape in REQUIRED_ENV.items():
-        if not shape.match(os.environ.get(name) or ""):
+        value = os.environ.get(name) or ""
+        if not shape.fullmatch(value) or ".." in value.split("/"):
             raise Refusal("env_unset")
+    for name in OPTIONAL_PATHS:
+        value = os.environ.get(name) or ""
+        if value and (not re.fullmatch(r"/[^\x00-\x1f\x7f]*", value) or ".." in value.split("/")):
+            raise Refusal("env_malformed")
 
 
 def read_request(stream) -> dict:
@@ -135,7 +157,7 @@ def read_request(stream) -> dict:
         raise Refusal("bad_request")
     if not all(isinstance(request[k], str) for k in REQUEST_KEYS):
         raise Refusal("bad_request")
-    if not REQUEST_ID.match(request["request_id"]) or not TRIP_ID.match(request["trip_id"]):
+    if not REQUEST_ID.fullmatch(request["request_id"]) or not TRIP_ID.fullmatch(request["trip_id"]):
         raise Refusal("bad_request")
     return request
 
@@ -146,7 +168,7 @@ def fetch_request(td, request_id: str) -> dict | None:
     raw = td.psql(f"""SELECT row_to_json(r) FROM (
   SELECT q.id, q.trip_id, q.choice, q.state, q.sign_in_method, q.running_now, q.safe_word_confirmed,
          (q.confirmed_at IS NOT NULL) AS confirmed,
-         (q.lease_owner IS NOT NULL) AS claimed,
+         (q.lease_owner IS NOT NULL) AS claimed, q.lease_owner, q.steps,
          (q.lease_owner IS NOT NULL AND q.lease_expires_at > now()) AS lease_live,
          EXISTS (SELECT 1 FROM control_plane.trip_memberships m
                   WHERE m.trip_id = q.trip_id AND m.user_id = q.requested_by AND m.role = 'owner'
@@ -222,11 +244,17 @@ def main(argv: list[str] | None = None, stdin=None) -> int:
             raise Refusal(reason)
         choice = row["choice"]       # from the row that has just passed every check, never from the caller
 
+        leaseholder = row.get("lease_owner")
+        earlier = row.get("steps") if isinstance(row.get("steps"), list) else []
+
         def still_valid() -> bool:
-            return verify(fetch_request(td, request["request_id"]), request) is None
+            """Asked before every step: the request is still this one, claimed, in its state, owner-confirmed, marked - and
+            the lease is still the SAME worker's. A lease that moved to another worker means this run's claim is over."""
+            again = fetch_request(td, request["request_id"])
+            return verify(again, request) is None and again is not None and again.get("lease_owner") == leaseholder
 
         with contextlib.redirect_stdout(io.StringIO()):    # one JSON object on stdout, whatever a step prints
-            done = td.run_request(request["trip_id"], choice, recheck=still_valid)
+            done = td.run_request(request["trip_id"], choice, prior_steps=earlier, recheck=still_valid)
     except Refusal as exc:
         return refuse(exc.reason)
     except td.Refused as exc:
