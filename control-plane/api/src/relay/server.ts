@@ -61,6 +61,7 @@ import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
 import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
+import { HealthRecordings, recordedDocumentStore, setSystemSendRefusalSink } from "./health-recordings.js";
 import { startAssistantEventsPurge } from "../analytics/purge-schedule.js";
 import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
@@ -75,6 +76,7 @@ import { WhatsAppPresence } from "./whatsapp/presence.js";
 import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
 import { httpSiteReader } from "../identity/backfill.js";
 import { startIdentityBackfillSweep } from "../identity/backfill-sweep.js";
+import { configureIdentityMirror, httpMirrorSite } from "../identity/mirror.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -496,9 +498,15 @@ async function main(): Promise<void> {
   const storeReadiness = await checkDocumentStore(process.env);
   const storeNotice = documentStoreNotice(storeReadiness);
   log(structuredLog(storeNotice.level, storeNotice.event, storeNotice.fields));
+  // What the owner's pages read about this relay (x-owner-f7-operations.md, section 6): the store check's result and the refused system
+  // sends, recorded fire-and-forget (health-recordings.ts) and never allowed to change what either does. Counters: no switch.
+  const recordings = runtime.db ? new HealthRecordings(runtime.db, log) : undefined;
+  recordings?.noteDocumentStore(storeReadiness);
+  setSystemSendRefusalSink(recordings ? (channel) => recordings.systemSendRefused(channel) : null);
   // Configured is enough: the store is guarded per write, so a share that is
   // missing now (or mounted later) is judged at each original, not once here.
-  const documentStore = documentStoreFromEnv();
+  const guardedStore = documentStoreFromEnv();
+  const documentStore = guardedStore && recordings ? recordedDocumentStore(guardedStore, recordings) : guardedStore;
   // The environment's pinned models, overridable per task at runtime by the
   // super admin (/model) — see model-task-settings.ts. Undefined when nothing is
   // configured, which keeps the no-runner behaviour exactly as it was.
@@ -647,6 +655,7 @@ async function main(): Promise<void> {
     host: runtime.host,
     mediaStore,
     log,
+    ...(recordings ? { recordSystemSendRefusal: (channel: string) => recordings.systemSendRefused(channel) } : {}),
     ...(assistantEvents ? { assistantEvents } : {}),
     ...(runtime.multiplexGatewayId ? { fallbackGatewayId: runtime.multiplexGatewayId } : {}),
     systemSends,
@@ -732,6 +741,7 @@ async function main(): Promise<void> {
   let stopEventsPurge: (() => void) | undefined;
   let stopPresenceSweep: (() => void) | undefined;
   let stopIdentityBackfill: (() => void) | undefined;
+  let stopIdentityMirror: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -900,9 +910,16 @@ async function main(): Promise<void> {
     // NOT only where WhatsApp is on: the 60-day purge of who-spoke rows must not wait for a presence write (a relay whose switches are all off
     // writes none), and the trip site's "not a member" is followed here so a linked sender the organizer ruled out there stops being that
     // traveller here. The site is read only for a trip whose `whatsapp_identity_link` switch is on; without a trip site only the purge runs.
+    // The new identity record's site half (single-message-identity PR 5): the site's mirror is pushed after an identity write and by this same sweep as
+    // repair, and a site-only assignment on the Photo senders page becomes an identity row. Only for a trip whose `single_identity` switch is on; with it
+    // off neither runs. Without a trip site there is nothing to push to or to read.
+    const identitySiteReader = runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null;
+    const identityMirrorSite = runtime.tripPhotos ? httpMirrorSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey }) : null;
+    if (identityMirrorSite) stopIdentityMirror = configureIdentityMirror(runtime.db, { site: identityMirrorSite, log });
     stopPresenceSweep = startWhatsAppPresenceSweep({
       db: runtime.db,
       ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
+      identity: { siteReader: identitySiteReader, mirror: identityMirrorSite },
       log,
     });
     // The identity backfill's standing chore (single-message-identity PR 4): for each trip whose `single_identity` switch is on, copy what the old
@@ -910,7 +927,7 @@ async function main(): Promise<void> {
     // listed (nothing of the new table is read or written for it, and the trip site is not asked). Best effort: a failure is one fixed-word line.
     stopIdentityBackfill = startIdentityBackfillSweep({
       db: runtime.db,
-      siteReader: runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null,
+      siteReader: identitySiteReader,
       log,
     });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
@@ -920,7 +937,7 @@ async function main(): Promise<void> {
       if (!eventsSetting.enabled) {
         log(structuredLog("warn", "owner_live.no_events", { effect: "the live view has no messages to show: ASSISTANT_EVENTS_ENABLED is not 1 in this relay" }));
       }
-      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log);
+      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log, recordings ? { afterBeat: () => recordings.flushDocumentStore() } : {});
     }
     // Keeps a super admin's `/model` override actually in force. Without this,
     // `/model` writes the override to the database and the switchable runner
@@ -973,6 +990,7 @@ async function main(): Promise<void> {
     stopEventsPurge?.();
     stopPresenceSweep?.();
     stopIdentityBackfill?.();
+    stopIdentityMirror?.();
     stopHealthBeat?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.
@@ -1002,6 +1020,8 @@ async function main(): Promise<void> {
   // Armed only when the start check failed and the deployment requires a store; a ready store gets no timer.
   const selfHeal = await startStoreSelfHeal({
     readiness: storeReadiness,
+    // The same check the self-heal runs by default, with its result noted for the owner's page on the way past (it changes nothing).
+    ...(recordings ? { check: async () => { const readiness = await checkDocumentStore(process.env); recordings.noteDocumentStore(readiness); return readiness; } } : {}),
     activity,
     log,
     exit: (code) => shutdown(code, { reason: "document_store_self_restart", exit_code: code }),

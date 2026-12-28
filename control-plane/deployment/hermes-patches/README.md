@@ -416,7 +416,8 @@ one can read anything, as the denylist's own comment says. `memories/` is the
 `memory` tool's store, which the companion reads by design; keeping a private
 conversation's words out of it is the guard plugin's side. `cache/web`,
 `cache/delegation` and the exec spill are not conversation stores and stay
-readable (the model is told to `read_file` them). `cron/output/` (what a
+readable by exact path (the model is told to `read_file` them); patch 0006 makes them
+unlistable and unsearchable. `cron/output/` (what a
 scheduled job answered) is the room's own; a private conversation cannot create a
 job (the guard plugin). The native Telegram/WhatsApp adapters' own session
 directories (`whatsapp/`, `platforms/whatsapp/session`) are not listed; a
@@ -448,3 +449,98 @@ the file's own check ran 2026-12-25 with `scripts/hermes-patches.sh check` (all 
 patches `APPLIES`, 324 tests pass, 3 skipped). `tests/scripts/test_hermes_patch_read_denylist.py`
 drives the same findings through Hermes' own interpreter against a `git archive` of
 `BASE_REV` and asserts the Mac checkout was only read.
+
+## 0006-spillover-session-scope
+
+**What it does.** A tool result too large for the context is saved to
+`$HERMES_HOME/cache/spillover/` and the model is told to page through it with
+`read_file`. Every session of a profile (the trip's room, each private
+conversation) used to save into, and could read from, that one flat directory. Now
+a tool result is readable only by the session that saved it:
+
+- **Layout.** The writer (`tools/tool_result_storage.py` `_write_to_spillover`, the one
+  place every spill passes through: `maybe_persist_tool_result`, the multimodal text
+  parts, the turn-budget path and the Codex retry) saves under
+  `cache/spillover/<scope>/<file>`, where `<scope>` is `s-` plus the first 32 hex digits of
+  the SHA-256 of the **session key** (`agent.file_safety.spillover_scope_of_key`). The
+  file name is what it was (`<tool call id>.txt`, or `budget_<n>.txt` when the call has no
+  id): two sessions that both name a result `budget_0` no longer overwrite each other.
+  The pruning (`cleanup_spillover_cache`) walks the session directories, removes expired
+  files, and then the empty directories. `get_spillover_dir()` is now the current session's
+  directory; `get_spillover_root()` is the base.
+- **Reading.** `get_read_block_error` allows a path in `cache/spillover` only when it is
+  `<this profile's home>/cache/spillover/<the reader's scope>/<file>`, one level deep. The
+  directory itself, another scope, a file beside the scope directories (the flat layout
+  older than this patch), a sibling profile's spillover and the Hermes root's are refused.
+  `read_file`, `search_files` on the file's exact path, `patch` (which returns a diff),
+  vision and transcription all ask the same function.
+- **Searching and listing.** `cache/spillover` joins the "exact path only" class of patch 0005
+  (`_ENUMERATION_ONLY_DIRS`): a search rooted at it, inside it or above it (the profile,
+  `cache/`, the Hermes root) is refused in every output mode and for `target="files"`
+  with any glob, and a missing file in it suggests no neighbour names. So a session can
+  read its own result by the path it was told, and nothing can enumerate any.
+- **`@file:` / `@folder:`** in a message (`agent/context_references.py`
+  `_ensure_reference_path_allowed`, the one place both go through) into `cache/spillover`
+  is refused for everybody, the session that saved the file included: the model reads its
+  own result with `read_file`; a person's message does not put one in front of it.
+- **`MEDIA:`** delivery: `cache/spillover` joins `_ROOT_CREDENTIAL_PATHS`, so a saved result
+  is never posted to a chat.
+
+**The identity, and why it is the session key.** The identity is the gateway **session key**
+(`<ns>:<platform>:<chat type>[:<chat>][:<thread>][:<user>]`): what Hermes keys a conversation on.
+For the web chat the relay's thread (`room`, `conv-<id>`) is part of it. A **compaction** mints a
+new session ID under the same key (`agent/conversation_compression.py` rebinds `HERMES_SESSION_ID`
+to the child), so a session that has compacted still reads what it saved before; a session
+ID would not survive it. A `/new` also mints a new session ID under the same key: same chat, same
+thread, same people, so it reads the earlier results of that conversation (it knows none of the
+paths unless the earlier turns say so). Opening a **different** conversation (a new private
+conversation is a new `conv-<id>` thread, hence a new key) starts with nothing. The key is
+read from the task-local context variable the gateway binds for each turn
+(`HERMES_SESSION_KEY`, `gateway.session_context._SESSION_KEY`, copied into the worker threads that run tools), and
+from nowhere else: `get_session_env` falls back to `os.environ`, and `HERMES_SESSION_ID` is
+written to `os.environ` process-wide, so a thread that had lost its context would otherwise pass
+for whichever session set the variable last. An unbound, cleared (`""`) or blank value is **unknown**.
+
+**It fails closed, both ways.** With the session unknown, every spillover read is refused, and
+the writer **writes nothing** and returns the bounded inline truncation the tool result had before
+spillover existed (a warning is logged): nobody could read that file back. An error while deciding
+is a refusal. The consequence for a caller with no session context is that a very large result is
+truncated, not saved: Hermes' own cron runs (they clear the session variables) and the CLI.
+A companion on the VM runs as a gateway, where every turn binds its key.
+
+**The same kind of change, for what else every session shares.** `cache/web` (the full text of
+every page `web_extract` fetched and of every browser snapshot), `cache/delegation` (subagent
+summaries and their live logs) and `cache/exec` (`execute_code` stdout) are written by name or
+by hash into one directory per profile and the model is told the exact path. They join the
+"exact path only" class: readable by the path the tool printed, not listable, not searchable
+(`_ENUMERATION_ONLY_DIRS`; 0005 listed `cache/web` among the directories a search may be
+rooted at, and its test is adjusted). `cache/web/extract-index.json` (the URL, title and time of
+every page any session fetched, under a name every deployment shares) and the `*.cache.md`
+reuse copies beside it, which the cache reads itself and the model is never told, are read-denied.
+These are not scoped per session: the web cache is shared by design, and a name that
+nobody was told is the protection, as for the hand-off directory in 0005.
+
+**Not covered.** `terminal`, `process_manage` and `execute_code` are in `disabled_toolsets` on a
+companion; a profile that enables one can read anything, as the denylist's own comment says, and
+under a remote terminal backend the whole `cache/spillover` tree is bind-mounted read-only into the
+sandbox. The scope is the conversation, not the person: everybody in the room shares the
+room's key. A file the model *writes* into another scope directory is not stopped by this patch (the
+write guard decides that). A result saved by a release before this patch sits flat in the directory
+and is refused to every session until it expires (24 hours). `HERMES_WRITE_SAFE_ROOT` is not
+involved: the patch's tests pass with it set to `/opt/data` (the image's value) and unset.
+
+**Edits in the Hermes tree:** `agent/file_safety.py` (`spillover_scope_of_key`,
+`current_spillover_scope`, the read branch, the enumeration list, `is_spillover_path`),
+`tools/tool_result_storage.py` (the writer, `get_spillover_dir`/`get_spillover_root`, the prune),
+`agent/context_references.py` (the reference refusal), `gateway/platforms/base.py` (the media
+credential list). Tests the patch carries: `tests/agent/test_spillover_session_scope.py` (the room,
+`conv-7` and `conv-8` against each other by exact path, search, list, `patch`, `@file:`, `MEDIA:`;
+the `budget_<n>` name; compaction, `/new` and a different conversation; no session, a cleared
+one, an environment variable in its place, a thread that lost the context; the prune) and one-line
+adjustments to `tests/tools/test_tool_result_storage.py`,
+`tests/agent/test_multimodal_tool_result_spill.py`,
+`tests/agent/test_codex_request_transport_diagnostics.py` (they now run as a bound session) and
+`tests/agent/test_file_safety_conversation_stores.py` (`cache/web` is no longer a place a search may
+be rooted). `tests/scripts/test_hermes_patch_spillover_scope.py` drives the same findings through
+Hermes' own interpreter against a `git archive` of `BASE_REV`, on the stock tree (they reproduce)
+and the patched one (none does).

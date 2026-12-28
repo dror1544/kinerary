@@ -84,7 +84,7 @@ export interface RelayHealthSource {
  */
 export function startRelayHealthBeat(
   db: Pick<pg.Pool, "connect">, source: RelayHealthSource, log: (line: string) => void,
-  options: { intervalMs?: number } = {},
+  options: { intervalMs?: number; afterBeat?: () => unknown } = {},
 ): () => void {
   const intervalMs = options.intervalMs ?? RELAY_HEALTH_INTERVAL_MS;
   let failing = false;
@@ -108,6 +108,9 @@ export function startRelayHealthBeat(
       });
       if (failing) log(structuredLog("info", "owner_live.heartbeat_recovered", {}));
       failing = false;
+      // Whatever else rides this beat (the document store's state, health-recordings.ts): after the heartbeat's own write, on its own
+      // connection, so what it needs cannot make the heartbeat fail. Never awaited into the beat's failure handling.
+      try { void Promise.resolve(options.afterBeat?.()).catch(() => {}); } catch { /* the beat is not its business */ }
     } catch (error) {
       if (!failing) log(structuredLog("warn", "owner_live.heartbeat_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN", effect: "the health panel shows the relay as stale until this recovers" }));
       failing = true;

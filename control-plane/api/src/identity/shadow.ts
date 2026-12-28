@@ -25,6 +25,7 @@
 import type pg from "pg";
 import { featureEnabled } from "../feature-switches.js";
 import { structuredLog } from "../redaction.js";
+import { scheduleIdentityMirrorPush } from "./mirror.js";
 import {
   SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, shadowCompare, shadowLogLine,
   type DecidedBy, type IdentityChannel, type OldResolverPerson,
@@ -150,6 +151,8 @@ export class IdentityShadow {
           await new Promise<void>((resolve) => setImmediate(resolve));
           if (!(await onWhenQueued.catch(() => false))) { this.say(structuredLog("info", "identity.shadow_skipped", { op, reason: "switch_off_when_queued" })); return; }
           const out = await task();
+          // A row changed: the site's mirror follows (debounced, after this task's own commit, outside the trip lock; a no-op where no mirror is configured).
+          if (out && typeof out === "object" && out.kind === "written") scheduleIdentityMirrorPush(this.db, tripId);
           if (out && typeof out === "object") {
             // Fixed words only: the kind, and the reason where there is one. A diverged legitimate claim leaves a trace without a key or a name.
             if (out.kind === "taken" || out.kind === "rejected") {
@@ -170,6 +173,22 @@ export class IdentityShadow {
 
   sighting(tripId: string, channel: IdentityChannel, senderKey: string, input: { at: Date; displayName?: string | null; photo?: boolean }): void {
     this.background("sighting", tripId, () => recordSighting(this.db, tripId, channel, senderKey, input, this.options()));
+  }
+
+  /**
+   * A signed-in site user wrote in the trip's web chat (single-message-identity PR 5, owner decision 4). The sender key is the relay's HMAC of the
+   * user; the username is the site SESSION's, never anything in the message. ONE background task: the row is named FIRST (`setIdentity`: via
+   * `site_login`, decided by `system`, the lowest rank, so it never overrides an organizer or a person's own decision and the writers' removal guard
+   * applies), and the sighting is recorded only if the naming was not refused (`recordSighting` has no removal guard of its own: a removed member
+   * with a live session must not get a row from it). No prompt, no claim, nothing sent to anyone.
+   */
+  webSighting(tripId: string, senderKey: string, username: string, at: Date): void {
+    this.background("web_sighting", tripId, async () => {
+      const named = await setIdentity(this.db, tripId, "web", senderKey, { username, decidedBy: "system", verifiedVia: "site_login", at }, this.options());
+      if (named.kind === "disabled" || named.kind === "rejected" || named.kind === "taken" || (named.kind === "superseded" && named.reason === "removed")) return named;
+      const seen = await recordSighting(this.db, tripId, "web", senderKey, { at }, this.options());
+      return named.kind === "written" ? named : seen;
+    });
   }
 
   left(tripId: string, channel: IdentityChannel, senderKey: string): void {

@@ -287,8 +287,8 @@ export function planBackfill(input: PlanInput): Plan {
       : input.telegramReleases?.get(row.key);
     cleared.add(slot(row.channel, row.key));
     if (releasedAt) {
-      // (The WhatsApp Release carries no time of its own: it is dated a millisecond BEFORE the run's `now`, which is what the site step's decision
-      // is stamped with, so a site assignment made since the Release wins in this run and the end state is reached in one run, not two.)
+      // (The WhatsApp Release carries no time of its own; it is dated a millisecond before the run's `now`. A site assignment that is still there
+      // does NOT beat it: the site's list carries no time either, so the site step counts the sender as a conflict and leaves the Release standing.)
       ops.push({ step, kind: "release", channel: row.channel, key: row.key, at: releasedAt });
       existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: "organizer", decidedAt: releasedAt, accountUserId: null });
     } else {
@@ -352,6 +352,10 @@ export function planBackfill(input: PlanInput): Plan {
           if (E.username !== siteOk) contest(channel, key, "site"); else counts.site.unchanged += 1;
           continue;
         }
+        // An organizer's decision that left the sender with NO traveller (a Release, or an ignore) outranks a site assignment that carries no time:
+        // the existing GET gives none, so the claim below would be stamped `now` and beat the organizer's older decision. It is a conflict, counted
+        // and never merged; only a LATER organizer decision (or the site's own live follow, which has a time) changes the sender.
+        if (E && E.username === null && E.decidedBy === "organizer") { contest(channel, key, "site"); continue; }
         claims.set(slot(channel, key), {
           channel, key, username: siteOk, via: "site_assignment", decidedBy: "site", at: now, seenAt: later(at(S?.lastSeen), at(S?.firstSeen)) ?? now,
           displayName: siteName ?? null, accountUserId: null,
