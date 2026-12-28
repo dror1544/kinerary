@@ -11,15 +11,14 @@
  */
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
-import { everProvisioned } from "./trip-clear.js";
-import { RUNNING_DATES_SQL, runsNow, type RunningDates } from "./trip-deletion.js";
+import { boundLockWait, everBuilt, isLockTimeout, RUNNING_DATES_SQL, runsNow, type RunningDates } from "./trip-deletion.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 export type Disposition = "cancelled" | "postponed";
 
 export type SetDispositionResult =
   | { ok: true; disposition: Disposition | null; at: Date | null; changed: boolean }
-  | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" | "TRIP_RUNNING_CONFIRM_REQUIRED" };
+  | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" | "TRIP_RUNNING_CONFIRM_REQUIRED" | "TRIP_BUSY" };
 
 /**
  * Sets, changes or clears (`null`) the mark, as `userId`. Repeating the mark a trip already has changes nothing: its time and author stand.
@@ -37,6 +36,7 @@ export async function setDisposition(
   const client = await db.connect();
   try {
     await client.query("BEGIN");
+    await boundLockWait(client);
     const found = await client.query<RunningDates & { disposition: Disposition | null; disposition_at: Date | null; deletion_requested_at: Date | null }>(
       `SELECT t.disposition, t.disposition_at, t.deletion_requested_at, ${RUNNING_DATES_SQL}
          FROM control_plane.trips t
@@ -53,7 +53,7 @@ export async function setDisposition(
       await client.query("COMMIT");
       return { ok: true, disposition: trip.disposition, at: trip.disposition_at, changed: false };
     }
-    if (trip.disposition === null && !input.confirmRunning && runsNow(trip, input.now) && await everProvisioned(client, input.tripId)) {
+    if (trip.disposition === null && !input.confirmRunning && runsNow(trip, input.now) && await everBuilt(client, input.tripId)) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "TRIP_RUNNING_CONFIRM_REQUIRED" };
     }
@@ -75,6 +75,7 @@ export async function setDisposition(
     return { ok: true, disposition: input.disposition, at: written.rows[0]?.disposition_at ?? null, changed: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
+    if (isLockTimeout(error)) return { ok: false, reason: "TRIP_BUSY" };
     throw error;
   } finally {
     client.release();

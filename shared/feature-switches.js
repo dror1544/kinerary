@@ -260,7 +260,7 @@ const FEATURE_SWITCHES = Object.freeze([
   }),
   // Delete a trip from the organizer dashboard (docs/specs/sprint-10/x-trip-delete.md, slice S1; owner decisions 2026-12-24 and
   // 2026-12-25). The trip's OWNER, from a full session (password or Google), can archive a trip or remove everything through the worker and
-  // the teardown order, and any organizer can mark a trip cancelled or postponed. OFF everywhere until an operator turns it on: off or unknown,
+  // the teardown order, and the owner can mark a trip cancelled or postponed. OFF everywhere until an operator turns it on: off or unknown,
   // every route behind it answers 404, owner included, and nothing here changes. It is never switched on with `--all` without the owner's word,
   // because it reaches every family's trip in use. Not member-visible: the name of an unreleased feature is itself withheld.
   Object.freeze({

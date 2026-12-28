@@ -52,9 +52,12 @@ describe("trip delete preview: the pure rules (AC-4, AC-5)", () => {
     }
   });
 
-  test("a trip without both dates is not running now (the definition: today is on or between its start and end dates)", () => {
+  test("a trip with no start date is not running now; one with no return date is, once it has started", () => {
     assert.equal(isRunningNow({ startDate: null, endDate: "2026-12-31", timeZone: "UTC", now: day("2026-12-25") }), false);
-    assert.equal(isRunningNow({ startDate: "2026-12-20", endDate: null, timeZone: "UTC", now: day("2026-12-25") }), false);
+    assert.equal(isRunningNow({ startDate: "2026-12-20", endDate: null, timeZone: "UTC", now: day("2026-12-25") }), true, "open-ended and under way");
+    assert.equal(isRunningNow({ startDate: "2026-12-26", endDate: null, timeZone: "UTC", now: day("2026-12-25") }), false, "open-ended, not started");
+    // 10:30 UTC on the 25th is the 26th at UTC+14: with no usable zone it counts as started.
+    assert.equal(isRunningNow({ startDate: "2026-12-26", endDate: null, timeZone: null, now: new Date("2026-12-25T10:30:00Z") }), true);
     assert.equal(isRunningNow({ startDate: "2026-02-30", endDate: "2026-12-31", timeZone: "UTC", now: day("2026-12-25") }), false, "not a real calendar date");
   });
 
@@ -353,11 +356,11 @@ describe("trip delete preview: GET /v1/trips/:id/deletion", { skip: SKIP }, () =
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.trip_deletion_requests")).rows[0].n, 0);
   });
 
-  test("the mutating routes do not exist in S1: nothing here can start a deletion", async () => {
+  test("the archive, restore and export routes do not exist yet (S4, S7)", async () => {
     const f = await ready();
-    for (const [method, path] of [["POST", "archive"], ["POST", "remove"], ["POST", "restore"], ["DELETE", "archive"], ["GET", "export"]] as const) {
+    for (const [method, path] of [["POST", "archive"], ["POST", "restore"], ["DELETE", "archive"], ["GET", "export"]] as const) {
       const r = await call(app, f.owner, method, `/v1/trips/${f.tripId}/${path}`, method === "GET" ? undefined : { name: "Alsace Christmas" });
-      assert.equal(r.statusCode, 404, `${method} ${path} must not exist yet (S2 to S4): ${r.body}`);
+      assert.equal(r.statusCode, 404, `${method} ${path} must not exist yet: ${r.body}`);
     }
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.trip_deletion_requests")).rows[0].n, 0);
   });

@@ -117,7 +117,8 @@ Read together:
 - **Built**: the trip was ever provisioned, by `trip-clear.ts`'s `everProvisioned` predicate (its four signals,
   over-inclusive on purpose). Not built means no site, no companion and no bound chat exist or ever existed.
 - **Running now**: today, in the trip's own time zone, is on or between its start and end dates. These are the
-  dates the reconciler's UNDERWAY rule reads. The server decides; the browser only shows what the server said.
+  dates the reconciler's UNDERWAY rule reads. The server decides; the browser only shows what the server said. A trip
+  with no return date yet counts as running from its start date on, so it asks for the safe word.
 - **Delete draft**: what a trip that is not built gets. **Keep memories** and **Remove everything**: the two choices
   a built trip gets.
 
@@ -492,9 +493,13 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
 
 ### Never racing a build (the reason #390 was split out)
 
-- The request route locks the trip's jobs, then `trips` last (the codebase's lock order, `trip-clear.ts`, LOCK
-  ORDER). If any provision job is not terminal (`queued`, `leased`, `running`, `waiting_for_user_action`), it
-  refuses with `TRIP_BUSY`. Otherwise it sets `trips.deletion_requested_at` in the same transaction.
+- The request route locks `trips` only, waits at most half a second for it, and reads the trip's jobs before and under
+  that lock. If any provision job is not terminal (`queued`, `leased`, `running`, `waiting_for_user_action`), or the row
+  is held by somebody else, it refuses with `TRIP_BUSY`. Otherwise it sets `trips.deletion_requested_at` in the same
+  transaction. (It does not lock the jobs first: on a first build the worker holds `trips` for the whole deploy and then
+  wants its job row, so that order deadlocked and the finished build lost. Found in review, 2026-12-27.)
+- An intake correction no longer cancels a job a worker is running. Cancelling the row did not stop the worker, so the
+  trip looked idle while it was still being deployed. The correction waits until the build is over.
 - From then on nothing starts building the trip. `generatePlan`, `retryProvision` and `issueApproval` refuse a trip
   with the mark, under their own `trips` lock. The worker's `_claim` adds `t.deletion_requested_at IS NULL` to the
   `FOR UPDATE OF j, pa, t` it already takes.
@@ -523,8 +528,7 @@ is singular and gender-neutral: infinitives and impersonal forms, never slash fo
    checks them again.
 4. After the request: Keep memories shows the trip under Archive, with **Download as zip**, **Delete the archive**,
    and (from S7) **Bring back**. Remove everything shows "Being removed" with the purge date.
-5. **Mark as cancelled / postponed** sits in Edit trip for any organizer-side member. The delete section stays the
-   owner's only.
+5. **Mark as cancelled / postponed** sits in Edit trip, for the owner only, like the delete section.
 
 | Key | English | עברית |
 |---|---|---|
@@ -739,10 +743,12 @@ shape; a code-only rollback leaves them unread`:
 **Routes** (portal, each with a `PORTAL_SCOPE_POLICY` row of `account`, each `requireMutation` except the reads):
 - `GET /v1/trips/:id/deletion`: the preview (which choice, running now, counts).
 - `POST /v1/trips/:id/archive` `{ name, safeWord? }`, `POST /v1/trips/:id/restore`.
-- `POST /v1/trips/:id/remove` `{ name, safeWord? }`: remove-all, or delete draft for a trip that is not built.
+- `POST /v1/trips/:id/remove` `{ name, safeWord? }`: remove-all, or delete draft for a trip that is not built. Answers
+  202 `{ id, requestId, choice, state: "requested" }`; 400 `NAME_MISMATCH`, `SAFE_WORD_MISMATCH` or `INVALID_REQUEST`;
+  409 `TRIP_BUSY` or `DELETION_REQUESTED`.
 - `GET /v1/trips/:id/export`: the zip of an archived trip, streamed.
 - `GET /v1/trips` gains `archived: true` rows for the owner, and a `removing` state with the purge date.
-- `PUT /v1/trips/:id/disposition` `{ disposition: "cancelled" | "postponed" | null }`, any organizer-side member.
+- `PUT /v1/trips/:id/disposition` `{ disposition: "cancelled" | "postponed" | null, confirmRunning? }`, the owner only.
 - `DELETE /v1/trips/:id/archive` `{ name }`: delete the archive (to the purge).
 - `GET /v1/memory/...` as in "The owner's memory", each a `GET` with policy `account`.
 - `/mcp/memory` (OAuth, scope `memory:read`), and its authorize page behind a full session.

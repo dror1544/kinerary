@@ -233,6 +233,7 @@ const SENTENCES: Record<string, string> = {
   PLAN_ALREADY_PENDING: "A plan for this trip is already waiting for approval.",
   PROVISION_IN_PROGRESS: "This trip is being built right now. Wait for it to finish.",
   TRIP_RETIRED: "This trip is retired and cannot be changed.",
+  TRIP_DELETION_REQUESTED: "This trip is being deleted and cannot be changed.",
   NO_COMPATIBLE_RELEASE: "No available release fits this trip's data.",
   ORGANIZER_NOT_ON_ROSTER: "The organizer is not on this trip's roster.",
   PLANNER_NOT_CONFIGURED: "Planning is not set up on this server, so a retry cannot start.",

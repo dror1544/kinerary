@@ -48,6 +48,11 @@ export function checkDeletionConfirmation(input: {
   return { ok: true };
 }
 
+/** The name the dashboard shows for a trip, so it is the name the owner is asked to type. The one place the fallbacks are written. */
+export function shownTripName(row: { title: string | null; destination_label: string | null }): string {
+  return row.title ?? row.destination_label ?? "Untitled trip";
+}
+
 // ── running now ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -78,8 +83,10 @@ const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function isRunningNow(input: { startDate: unknown; endDate: unknown; timeZone: unknown; now: Date }): boolean {
   const start = leadingDate(input.startDate), end = leadingDate(input.endDate);
-  if (start === null || end === null) return false;
   const zone = usableZone(input.timeZone);
+  if (start === null) return false;
+  // No return date yet (an open-ended trip): once it has started it counts as running, in the direction of asking more.
+  if (end === null) return start <= (zone ? dayInZone(input.now, zone) : utcDay(input.now.getTime() + 14 * HOUR_MS));
   if (zone) {
     const today = dayInZone(input.now, zone);
     return start <= today && today <= end;
@@ -104,6 +111,25 @@ export function runsNow(row: RunningDates, now: Date): boolean {
     startDate: leadingDate(row.departure) ?? row.start_date, endDate: leadingDate(row.return_date) ?? row.end_date,
     timeZone: row.time_zone, now,
   });
+}
+
+/**
+ * Bounds this transaction's wait for a lock. On a first build the worker holds the `trips` row for the whole deploy, so a route that waited for
+ * it would hold an API connection for minutes. Below Postgres' 1 s deadlock check, so the caller, never the worker, gives way.
+ */
+export async function boundLockWait(client: pg.PoolClient, ms = 500): Promise<void> {
+  await client.query("SELECT set_config('lock_timeout', $1, true)", [`${ms}ms`]);
+}
+/** The error a bounded wait ends in: somebody else holds the row, so the trip is busy. */
+export const isLockTimeout = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === "55P03";
+
+/**
+ * Was the trip ever built? `everProvisioned`'s signals, plus an address: a trip registered by hand has a runtime route and may have no job and no
+ * chat, and calling it a draft would skip the safe word on a live site.
+ */
+export async function everBuilt(db: pg.Pool | pg.PoolClient, tripId: string): Promise<boolean> {
+  if (await everProvisioned(db, tripId)) return true;
+  return ((await db.query("SELECT 1 FROM control_plane.runtime_routes WHERE trip_id = $1 LIMIT 1", [tripId])).rowCount ?? 0) > 0;
 }
 
 // ── the preview ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -141,7 +167,7 @@ export async function previewDeletion(db: pg.Pool, tripId: string, now: Date): P
   if (!row) return null;
 
   const [built, counts, busy] = await Promise.all([
-    everProvisioned(db, tripId),
+    everBuilt(db, tripId),
     db.query<{ members: string; bindings: string; documents: string; invites: string }>(
       `SELECT (SELECT count(*) FROM control_plane.trip_memberships WHERE trip_id = $1 AND status = 'active')::text AS members,
               (SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND closed_at IS NULL)::text AS bindings,
