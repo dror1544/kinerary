@@ -44,9 +44,12 @@ export function whenOrNever(value: string | null | undefined, now: Date = new Da
   return whenText(value, now);
 }
 
-/** "web_chat" becomes "Web chat". The raw name stays the identifier, shown beside it. */
+/** Product names keep their own spelling wherever they stand in a switch name. */
+const PROPER_WORDS: Record<string, string> = { whatsapp: "WhatsApp", telegram: "Telegram" };
+
+/** "web_chat" becomes "Web chat", "whatsapp" becomes "WhatsApp". The raw name stays the identifier, shown beside it. */
 export function switchTitle(name: string): string {
-  const words = name.replace(/_/g, " ").trim();
+  const words = name.replace(/_/g, " ").trim().split(" ").map((word) => (Object.hasOwn(PROPER_WORDS, word) ? PROPER_WORDS[word] : word)).join(" ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 

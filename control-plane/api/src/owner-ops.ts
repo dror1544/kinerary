@@ -249,7 +249,8 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
         release: { currentReleaseId: t.current_release_id, previousReleaseId: t.previous_release_id, lastRollout: rolloutOf(t) },
         companion,
         can: {
-          retry: deps.planner !== undefined && !t.slug.startsWith(RETIRED_SLUG_PREFIX) && RETRY_ADVICE_STATES.includes(t.lifecycle_state),
+          // A suspended trip is resumed first: building a site for it would only produce one nobody may use.
+          retry: deps.planner !== undefined && !suspended && !t.slug.startsWith(RETIRED_SLUG_PREFIX) && RETRY_ADVICE_STATES.includes(t.lifecycle_state),
           suspend: !suspended,
           resume: suspended,
         },

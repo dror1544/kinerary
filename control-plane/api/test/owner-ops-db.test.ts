@@ -778,7 +778,7 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
     const reason = `a reason typed by the owner ${hex(3)}`;
     assert.equal((await send(app, "POST", `/v1/owner/ops/trips/${t}/suspend`, asSession(s), { reason })).statusCode, 200);
     const suspended = (await get(t)).json() as J;
-    assert.deepEqual([suspended.suspended, suspended.suspension.reason, typeof suspended.suspension.at, suspended.can], [true, reason, "string", { retry: true, suspend: false, resume: true }]);
+    assert.deepEqual([suspended.suspended, suspended.suspension.reason, typeof suspended.suspension.at, suspended.can], [true, reason, "string", { retry: false, suspend: false, resume: true }]);
     assert.equal((await send(app, "POST", `/v1/owner/ops/trips/${t}/resume`, asSession(s), {})).statusCode, 200);
     const resumed = (await get(t)).json() as J;
     assert.deepEqual([resumed.suspended, resumed.suspension], [false, null], "the old reason is not shown once the trip is resumed");

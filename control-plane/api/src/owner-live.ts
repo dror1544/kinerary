@@ -140,6 +140,8 @@ export interface LiveSnapshot {
   windows: { fiveMinutesSince: string; todaySince: string };
   trips: LiveTripRow[];
   changes: LiveChange[];
+  /** The slug of each trip `changes` names, by id: `trips` holds the active ones only, and a draft or suspended trip changes too. */
+  tripSlugs: Record<string, string>;
   health: LiveHealth;
 }
 
@@ -405,8 +407,13 @@ export async function buildSnapshot(db: Pick<pg.Pool, "connect">, now: Date): Pr
       };
     }).sort((a, b) => Number(b.activeNow) - Number(a.activeNow) || (b.lastMessageAt ?? "").localeCompare(a.lastMessageAt ?? "") || a.id.localeCompare(b.id));
     const changes = (await changesSince(client, new Date(now.getTime() - 24 * 3_600_000), 100)).map((c) => c.change);
+    const changedIds = [...new Set(changes.map((c) => c.trip).filter((id): id is string => id !== null))];
+    const named = changedIds.length
+      ? await client.query<{ id: string; slug: string }>("SELECT id, slug FROM control_plane.trips WHERE id = ANY($1::text[])", [changedIds])
+      : { rows: [] };
+    const tripSlugs = Object.fromEntries(named.rows.map((r) => [r.id, r.slug]));
     const health = await readHealth(client, now);
-    return { generatedAt: now.toISOString(), cursor, windows: { fiveMinutesSince: fiveMinutesSince.toISOString(), todaySince: todaySince.toISOString() }, trips: rows, changes, health };
+    return { generatedAt: now.toISOString(), cursor, windows: { fiveMinutesSince: fiveMinutesSince.toISOString(), todaySince: todaySince.toISOString() }, trips: rows, changes, tripSlugs, health };
   }, true);
 }
 

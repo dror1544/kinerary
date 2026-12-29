@@ -148,6 +148,18 @@ describe("the Live page's change: a feature switch changed", { skip: SKIP }, () 
     assert.equal(json.changes.filter((c) => c.kind === "switch_changed").length, 3);
     assert.equal(body.includes("sha256"), false);
   });
+
+  test("the snapshot names the trips its changes are about, active or not, and no other trip", async () => {
+    const draft = await mkTrip(h.pool, { lifecycle: "draft" });
+    const quiet = await mkTrip(h.pool, { lifecycle: "draft" });
+    await history(h.pool, { switch: "web_chat", scope: "trip", trip: draft, on: true });
+    const { json } = await snapshot(h);
+    const slugs = (json as unknown as { tripSlugs: Record<string, string> }).tripSlugs;
+    const row = await h.pool.query<{ slug: string }>("SELECT slug FROM control_plane.trips WHERE id = $1", [draft]);
+    assert.equal(slugs[draft], row.rows[0]!.slug);
+    assert.equal(json.changes.some((c) => c.trip === quiet), false);
+    assert.equal(quiet in slugs, false);
+  });
 });
 
 describe("an older database (no migration yet): the page still answers, the new fields are null, the relay's recordings stay quiet", { skip: SKIP }, () => {
