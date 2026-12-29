@@ -130,6 +130,10 @@ class Tests(unittest.TestCase):
   self.assertIn('would come back in the room',section)
   self.assertIn('say plainly that what is said in a private conversation is not kept for the other chats',section)
   self.assertIn('What was said in the room may be used in a private conversation; nothing said in a private conversation is ever used in the room',section)
+  # Guard plugin 1.3.1 (default-deny writes since 1.2.0): every local write is refused in a private turn (a file, a skill, a note), so the SOUL says so and names no tool.
+  self.assertIn('Never create or change a file, a skill or a note from there',section)
+  self.assertIn('would come back in the room',section.split('Never create or change a file, a skill or a note from there')[1])
+  self.assertIn('If saving is refused, carry on and answer in the conversation instead',section)
   # Declining: plain words, the way back, the button's own name, and no promise to do it on the side.
   self.assertIn('not available in a private conversation',section)
   self.assertIn('"Back to everyone"',section)
