@@ -6,6 +6,8 @@ import {
   type BindingList, type ChainEntry, type CompanionEntry, type CompanionModels, type CompanionState, type CompanionTrip, type CredentialSource, type FunctionGroup, type ModelFunction, type ModelFunctions, type ModelProvider, type ModelProviders,
   type ModelRunner, type ProviderTestDetail,
 } from "./models-api";
+import { OtherProviders, ProviderStatusBar, ProviderStatusLines, useProviderStatus } from "./ProviderStatus";
+import type { ProviderStatusEntry } from "./provider-status-api";
 
 /**
  * The owner's Models page (docs/specs/sprint-10/x-owner-model-settings.md): the provider credentials the relay may use, and, for every
@@ -66,7 +68,7 @@ const testWords: Record<ProviderTestDetail, string> = {
   not_configured: "Nothing is saved or set for this provider yet.",
 };
 
-function ProviderCard({ provider, storeReady, onChange }: { provider: ModelProvider; storeReady: boolean; onChange: (next: ModelProvider) => void }) {
+function ProviderCard({ provider, storeReady, onChange, health }: { provider: ModelProvider; storeReady: boolean; onChange: (next: ModelProvider) => void; health?: ProviderStatusEntry }) {
   const titleId = useId();
   const fieldId = useId();
   const [value, setValue] = useState("");
@@ -136,6 +138,7 @@ function ProviderCard({ provider, storeReady, onChange }: { provider: ModelProvi
         {provider.configured && provider.changedBy ? <div><dt>Changed</dt><dd>By {provider.changedBy}{provider.changedAt ? `, ${stamp(provider.changedAt)}` : ""}</dd></div> : null}
         {provider.status ? <div><dt>Last report</dt><dd>{stamp(provider.status.checkedAt)}</dd></div> : null}
       </dl>
+      <ProviderStatusLines entry={health} />
       {provider.writable && provider.kind !== "login" ? (
         <form className="models-form" onSubmit={submit}>
           <label htmlFor={fieldId}>{provider.configured ? `Replace with a new ${noun}` : `New ${noun}`}</label>
@@ -171,14 +174,19 @@ function ProvidersSection({ data }: { data: ModelProviders }) {
   const replace = (next: ModelProvider) =>
     queryClient.setQueryData<ModelProviders>(PROVIDERS_KEY, (old) => (old ? { ...old, providers: old.providers.map((p) => (p.id === next.id ? next : p)) } : old));
   const storeReady = data.credentialStore === "ready";
+  const status = useProviderStatus();
+  const entries = status.data?.providers ?? [];
+  const cardIds = new Set<string>(data.providers.map((p) => p.id));
   return (
     <section aria-labelledby="models-providers-title">
       <h2 id="models-providers-title">Providers</h2>
       <p className="subtle">The accounts the relay signs in to. A value saved here is used instead of the environment's, and is never shown again.</p>
       {!storeReady ? <p className="notice" role="note">This deployment has no credential key configured, so keys and tokens cannot be saved here. The environment's values keep working.</p> : null}
+      <ProviderStatusBar status={status} />
       <div className="models-grid">
-        {data.providers.map((provider) => <ProviderCard key={provider.id} provider={provider} storeReady={storeReady} onChange={replace} />)}
+        {data.providers.map((provider) => <ProviderCard key={provider.id} provider={provider} storeReady={storeReady} onChange={replace} health={entries.find((entry) => entry.id === provider.id)} />)}
       </div>
+      <OtherProviders entries={entries.filter((entry) => !cardIds.has(entry.id))} />
     </section>
   );
 }

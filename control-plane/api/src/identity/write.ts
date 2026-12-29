@@ -16,9 +16,9 @@
  * an organizer (or the site, acting for one) set is lifted only by an organizer or the site; a decision with no rank never wins. Writers run
  * in one transaction under a per-trip advisory lock of their own (`trip-identity:<trip>`; NOT the lock `claimTraveller` takes, which guards the old tables), so two
  * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose redeemed invite
- * was revoked and that has no LIVE invite left (live = `unused` or `redeemed`, as site_invites_trip_runtime_live_idx reads it; an `expired` one is not live)
- * (`superseded` / `removed`). That closes the race for a member who joined by invite. It does NOT catch a member who has a password and no invite, nor a
- * mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
+ * was revoked and that no person has accepted since (no REDEEMED invite, no password credential; an `unused` or `expired` invite is an offer, not a person)
+ * (`superseded` / `removed`). `removeMember` also records the removed usernames in `trip_removed_usernames` (PR 5), so a member who had only a trip PASSWORD
+ * is refused the same way. It does NOT catch a mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
  *
  * WHAT A RELEASE AND A LIFT LEAVE BEHIND (decisions, in the handover). An UNASSIGN (`username: null`) keeps its `decided_by` / `decided_at`: the
  * organizer's Release is a decision, and a person's own later claim (rank 2) does not undo it (the old path blocks that sender's prompts for
@@ -31,7 +31,7 @@ import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { featureEnabled } from "../feature-switches.js";
 import {
-  IDENTITY_CHANNELS, SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, decisionRank, decisionSupersedes, mayLiftIgnore,
+  IDENTITY_CHANNELS, SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, SITE_USERNAME, decisionRank, decisionSupersedes, mayLiftIgnore,
   type DecidedBy, type IdentityChannel,
 } from "./resolve.js";
 
@@ -48,6 +48,11 @@ export interface WriteOptions {
   log?: (line: string) => void;
   /** A cached switch read for a hot path (`shadow.ts`). Default: `featureEnabled`, one query per call, off for anything unreadable. */
   switchOn?: (tripId: string, name: string) => Promise<boolean>;
+  /**
+   * For a QUEUED task (`shadow.ts`) that undoes a decision (a clear, an account link): when it was queued. A row decided AFTER that moment is a newer
+   * fact than the task knew of (a later claim, a backfill that ran while the task waited), and the task leaves it alone.
+   */
+  notDecidedAfter?: Date;
 }
 
 export type WriteOutcome =
@@ -128,7 +133,7 @@ export async function recordSighting(
        last_photo_at = CASE WHEN EXCLUDED.last_photo_at IS NULL THEN t.last_photo_at
                             ELSE GREATEST(COALESCE(t.last_photo_at, EXCLUDED.last_photo_at), EXCLUDED.last_photo_at) END,
        state         = CASE WHEN t.state = 'left' THEN 'seen' ELSE t.state END,
-       display_name  = CASE WHEN t.state = 'ignored' OR t.participant_username IS NOT NULL THEN t.display_name
+       display_name  = CASE WHEN t.state = 'ignored' OR t.participant_username IS NOT NULL OR t.account_user_id IS NOT NULL THEN t.display_name
                             ELSE COALESCE(EXCLUDED.display_name, t.display_name) END
      WHERE t.state = 'left'
         OR (EXCLUDED.last_photo_at IS NULL AND t.last_seen_at < EXCLUDED.last_seen_at - make_interval(secs => $8))
@@ -152,6 +157,17 @@ interface Existing {
 /** The per-trip advisory lock every writer holds for its transaction, and `removeMember` takes before it clears a removed member's rows. */
 export const identityLockKey = (tripId: string): string => `trip-identity:${tripId}`;
 
+/**
+ * A shadow or backfill transaction waits at most this long for the per-trip lock, and runs at most this long: the new path shares the old path's
+ * connection pool, so one that waits for ever (a stuck holder) would starve the old path of connections. Transaction-local (`set_config(.., true)`),
+ * so nothing leaks to the next user of the pooled connection. A timeout is an error the caller's fixed-word log reports; nothing is half-written.
+ */
+export const IDENTITY_LOCK_TIMEOUT = "5s";
+export const IDENTITY_STATEMENT_TIMEOUT = "15s";
+export async function setTimeouts(client: Pick<pg.PoolClient, "query">): Promise<void> {
+  await client.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)", [IDENTITY_LOCK_TIMEOUT, IDENTITY_STATEMENT_TIMEOUT]);
+}
+
 /** The unique indexes of the table, by name: a 23505 means different things for each (see `locked`). */
 const SENDER_INDEX = "trip_identities_sender_idx";
 const TRAVELLER_INDEX = "trip_identities_traveller_idx";
@@ -174,6 +190,7 @@ async function locked(
     const client = await db.connect();
     try {
       await client.query("BEGIN");
+      await setTimeouts(client);
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(tripId)]);
       const found = await client.query<Existing>(
         `SELECT id, participant_username, verified_via, decided_by, decided_at, state, account_user_id
@@ -199,11 +216,18 @@ async function locked(
   }
 }
 
-/** Was this username's person REMOVED from the trip? A redeemed invite of theirs is revoked and no live invite or password credential names it. */
+/**
+ * Was this username's person REMOVED from the trip? Either a redeemed invite of theirs was revoked, or `removeMember` recorded the name in
+ * `trip_removed_usernames` (the only trace a member with just a trip PASSWORD leaves: their credential is deleted) AND nobody has really accepted
+ * the name since: no REDEEMED invite and no password credential names it now (the person was added back and took the place). An invite that is
+ * only `unused` (or `expired`) is an offer, not a person: it does not clear the removal, or the removed person's sender could come back the moment
+ * an organizer re-invited the name. (The migrations run before this code does.)
+ */
 async function removedUsername(client: Pick<pg.PoolClient, "query">, tripId: string, username: string): Promise<boolean> {
   const { rows } = await client.query<{ removed: boolean }>(
-    `SELECT (EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
-             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state IN ('unused', 'redeemed'))
+    `SELECT ((EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM control_plane.trip_removed_usernames WHERE trip_id = $1 AND runtime_username = $2))
+             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'redeemed')
              AND NOT EXISTS (SELECT 1 FROM control_plane.web_password_credentials WHERE trip_id = $1 AND runtime_username = $2)) AS removed`,
     [tripId, username],
   );
@@ -221,6 +245,8 @@ export interface SetInput {
   displayName?: string | null;
   /** The control-plane account that redeemed a dashboard code (the row's role is derived from its membership). Kept when omitted. */
   accountUserId?: string | null;
+  /** When the sender was last seen, for a row this call CREATES (default `at`): the backfill's, so a row made from old data does not claim a sighting at the time it was copied. */
+  seenAt?: Date;
 }
 
 /**
@@ -239,6 +265,8 @@ export async function setIdentity(
   const username = input.username;
   if (username !== null && (typeof username !== "string" || username.length < 1 || username.length > 80)) return { kind: "rejected", reason: "username" };
   if (username !== null && !VERIFIED_VIA[ch].includes(input.verifiedVia as string)) return { kind: "rejected", reason: "via" };
+  // A web row's name comes from a login, and the site's mirror takes only the site's own handle shape: anything else is refused here, not later by the site.
+  if (ch === "web" && username !== null && !SITE_USERNAME.test(username)) return { kind: "rejected", reason: "username" };
   const name = username === null ? null : validName(input.displayName);
   if (name === undefined) return { kind: "rejected", reason: "name" };
   if (!(await enabled(db, tripId, ch, options))) return { kind: "disabled" };
@@ -252,8 +280,8 @@ export async function setIdentity(
       await client.query(
         `INSERT INTO control_plane.trip_identities
            (id, trip_id, channel, sender_key, participant_username, display_name, verified_via, decided_by, decided_at, state, first_seen_at, last_seen_at, account_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'seen', $9, $9, $10)`,
-        [identityRowId(), tripId, ch, senderKey, username, name, input.verifiedVia, input.decidedBy, input.at, account ?? null],
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'seen', $11, $11, $10)`,
+        [identityRowId(), tripId, ch, senderKey, username, name, input.verifiedVia, input.decidedBy, input.at, account ?? null, validAt(input.seenAt) ? input.seenAt : input.at],
       );
       return { kind: "written", created: true };
     }
@@ -262,8 +290,16 @@ export async function setIdentity(
       // Lifting: only an organizer or the site lifts one of theirs, and the lift must itself outrank or follow the ignore.
       if (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held)) return { kind: "superseded", reason: "ignored" };
     } else if (row.participant_username === username) {
-      // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person.
-      if (username === null || decisionRank(input.decidedBy) <= decisionRank(row.decided_by)) return { kind: "unchanged" };
+      // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person, and an EXPLICIT
+      // account that differs from the row's (an old link made without the account that a stale row still holds: the role is derived from it, so a
+      // kept stale owner account would answer organizer where the old path answers participant). The account alone changes: never the decision.
+      if (username === null || decisionRank(input.decidedBy) <= decisionRank(row.decided_by)) {
+        if (username !== null && account !== undefined && (row.account_user_id ?? null) !== account) {
+          await client.query("UPDATE control_plane.trip_identities SET account_user_id = $2 WHERE id = $1", [row.id, account]);
+          return { kind: "written", created: false };
+        }
+        return { kind: "unchanged" };
+      }
     } else if (!decisionSupersedes(incoming, held)) {
       return { kind: "superseded", reason: "rank" };
     }
@@ -363,6 +399,167 @@ export async function followSiteDecision(
   const groupMade = row.account_user_id === null && (row.verified_via === "group_membership" || row.verified_via === "organizer_confirmed");
   if (groupMade && row.participant_username !== site.username) return ignoreSender(db, tripId, channel, senderKey, { decidedBy: "site", at }, options);
   return { kind: "unchanged" };
+}
+
+// ── The owner's own "me" link, an unassign by deletion, and the backfill's presence merge (PR 4) ──────────────────────────
+
+/**
+ * A WhatsApp sender that redeemed a DASHBOARD CODE and so is linked to an ACCOUNT, with no roster traveller to name (`trip_person_links` with
+ * `participant_username` NULL, `account_user_id` set: the owner's own "me" connection). Stored as a row with NO username, `verified_via =
+ * 'dashboard_code'`, the account, and no decision (`decided_by` NULL): nobody is guessed to be a roster person. `resolveIdentity` answers it as
+ * the old resolver does (a person-less sender whose role comes from the account's membership). Creates the row, or sets the account on an
+ * undecided one; a sender that already NAMES a traveller, or that is `ignored`, is left alone (`superseded`).
+ */
+export async function setAccountLink(
+  db: Pool, tripId: string, senderKey: string, input: { accountUserId: string; at: Date; displayName?: string | null }, options: WriteOptions = {},
+): Promise<WriteOutcome> {
+  const channel = "whatsapp";
+  const bad = shapeError(tripId, channel, senderKey);
+  if (bad) return { kind: "rejected", reason: bad };
+  if (!validAt(input?.at)) return { kind: "rejected", reason: "time" };
+  if (typeof input.accountUserId !== "string" || input.accountUserId.length === 0 || input.accountUserId.length > 200) return { kind: "rejected", reason: "username" };
+  const name = validName(input.displayName);
+  if (name === undefined) return { kind: "rejected", reason: "name" };
+  if (!(await enabled(db, tripId, channel, options))) return { kind: "disabled" };
+  return locked(db, tripId, channel, senderKey, async (client, row) => {
+    if (!row) {
+      await client.query(
+        `INSERT INTO control_plane.trip_identities
+           (id, trip_id, channel, sender_key, display_name, verified_via, state, first_seen_at, last_seen_at, account_user_id)
+         VALUES ($1, $2, $3, $4, $5, 'dashboard_code', 'seen', $6, $6, $7)`,
+        // No name: the old path erases the push name once any link exists, and the resolver answers a "me" link with none.
+        [identityRowId(), tripId, channel, senderKey, null, input.at, input.accountUserId],
+      );
+      return { kind: "written", created: true };
+    }
+    if (row.state === "ignored") return { kind: "superseded", reason: "ignored" };
+    if (row.participant_username !== null) return { kind: "superseded", reason: "rank" };
+    if (options.notDecidedAfter && row.decided_at && row.decided_at.getTime() > options.notDecidedAfter.getTime()) return { kind: "superseded", reason: "rank" };
+    if (row.account_user_id === input.accountUserId && row.verified_via === "dashboard_code") return { kind: "unchanged" };
+    await client.query(
+      "UPDATE control_plane.trip_identities SET verified_via = 'dashboard_code', account_user_id = $2, display_name = NULL WHERE id = $1",
+      [row.id, input.accountUserId],
+    );
+    return { kind: "written", created: false };
+  });
+}
+
+/**
+ * The old path DELETED a person link (a rebind by code, a dashboard Remove, a membership that ended): the sender is no longer that traveller. The
+ * row loses its traveller, its provenance, its decision and its account, keeps its times and its state, and the sender is undecided again, exactly
+ * as a sender with no link is. NOT an organizer's Release (`setIdentity` with no username, which keeps the decision: the old Release blocks the
+ * sender for ever). A row that names nobody and holds no account (an undecided sender, or a Release's remembered decision) is left as it is, and
+ * so is an `ignored` one (its state is its own decision).
+ */
+export async function clearLink(
+  db: Pool, tripId: string, channel: string, senderKey: string, options: WriteOptions = {},
+): Promise<WriteOutcome> {
+  const bad = shapeError(tripId, channel, senderKey);
+  if (bad) return { kind: "rejected", reason: bad };
+  if (!(await enabled(db, tripId, channel as IdentityChannel, options))) return { kind: "disabled" };
+  return locked(db, tripId, channel, senderKey, async (client, row) => {
+    if (!row || row.state === "ignored" || (row.participant_username === null && row.account_user_id === null)) return { kind: "unchanged" };
+    if (options.notDecidedAfter && row.decided_at && row.decided_at.getTime() > options.notDecidedAfter.getTime()) return { kind: "superseded", reason: "rank" };
+    await client.query(
+      `UPDATE control_plane.trip_identities
+          SET participant_username = NULL, verified_via = NULL, decided_by = NULL, decided_at = NULL, account_user_id = NULL, display_name = NULL
+        WHERE id = $1`,
+      [row.id],
+    );
+    return { kind: "written", created: false };
+  });
+}
+
+/** What the backfill carries from the old presence row (and the site's own first/last seen) onto the same sender's new row. */
+export interface PresenceMerge {
+  firstSeenAt: Date;
+  lastSeenAt: Date;
+  lastPhotoAt?: Date | null;
+  /** Kept only while the sender is undecided and not ignored, and only when the new row has none (a name is never overwritten here). */
+  displayName?: string | null;
+  /** The old presence row says `left`. */
+  left?: boolean;
+  promptCount?: number;
+  lastPromptAt?: Date | null;
+  /** A `timestamptz` as Postgres prints it, including `infinity` (a Release's permanent block): never round-tripped through a JS Date. */
+  blockedUntil?: string | null;
+  /**
+   * The three prompt fields above come from an old presence row, which is the only thing that writes them: COPY them exactly (a claim or an un-hide
+   * sets `blocked_until` back to NULL and the old prompt path counts down, so "the larger" would keep a block the old path has lifted). Unset for
+   * a merge with no presence row behind it, whose zeros must not erase what the new row holds.
+   */
+  promptsAuthoritative?: boolean;
+}
+const TIMESTAMPTZ_TEXT = /^[0-9A-Za-z :.+-]{1,40}$/;
+
+/**
+ * Merges what the old presence table and the site's sender list say about one sender onto its `trip_identities` row (creating an UNDECIDED row
+ * when there is none), for the backfill. SQL to SQL, in one statement, with the merge rules of spec section 6: the OLDER `first_seen_at`, the NEWER
+ * `last_seen_at` / `last_photo_at`, the larger `prompt_count`, the later `last_prompt_at` / `blocked_until` (or, with `promptsAuthoritative`, copied exactly); a username is never touched, a name
+ * is never overwritten, an ignored row stays ignored (an ignore is `ignoreSender`'s), `left` only where the old row is at least as new. A row that
+ * would not change is not written (`unchanged`), so a re-run reports nothing to do. Takes no lock of its own: the backfill holds the trip's.
+ * Works for any channel; it is the ONLY writer that can make an undecided Telegram row without `single_identity_telegram_seen`, which is about
+ * live sightings of a person, not about copying what the old tables already hold.
+ */
+export async function mergePresence(
+  db: Queryable, tripId: string, channel: string, senderKey: string, input: PresenceMerge, options: WriteOptions = {},
+): Promise<WriteOutcome> {
+  const bad = shapeError(tripId, channel, senderKey);
+  if (bad) return { kind: "rejected", reason: bad };
+  if (!validAt(input?.firstSeenAt) || !validAt(input.lastSeenAt) || (input.lastPhotoAt != null && !validAt(input.lastPhotoAt)) || (input.lastPromptAt != null && !validAt(input.lastPromptAt))) {
+    return { kind: "rejected", reason: "time" };
+  }
+  const name = validName(input.displayName);
+  if (name === undefined) return { kind: "rejected", reason: "name" };
+  const count = input.promptCount ?? 0;
+  if (!Number.isInteger(count) || count < 0 || count > 1_000_000) return { kind: "rejected", reason: "check" };
+  if (input.blockedUntil != null && !TIMESTAMPTZ_TEXT.test(input.blockedUntil)) return { kind: "rejected", reason: "time" };
+  if (!(await enabled(db, tripId, channel as IdentityChannel, options))) return { kind: "disabled" };
+  const first = input.firstSeenAt;
+  const last = input.lastSeenAt.getTime() >= first.getTime() ? input.lastSeenAt : first;
+  const result = await db.query<{ created: boolean }>(
+    `INSERT INTO control_plane.trip_identities AS t
+       (id, trip_id, channel, sender_key, display_name, state, first_seen_at, last_seen_at, last_photo_at, prompt_count, last_prompt_at, blocked_until)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz)
+     ON CONFLICT (trip_id, channel, sender_key) DO UPDATE SET
+       first_seen_at = LEAST(t.first_seen_at, EXCLUDED.first_seen_at),
+       last_seen_at  = GREATEST(t.last_seen_at, EXCLUDED.last_seen_at),
+       last_photo_at = CASE WHEN EXCLUDED.last_photo_at IS NULL THEN t.last_photo_at
+                            ELSE GREATEST(COALESCE(t.last_photo_at, EXCLUDED.last_photo_at), EXCLUDED.last_photo_at) END,
+       state = CASE WHEN t.state = 'ignored' THEN 'ignored'
+                    WHEN EXCLUDED.state = 'left' AND t.state = 'seen' AND EXCLUDED.last_seen_at >= t.last_seen_at THEN 'left'
+                    WHEN EXCLUDED.state = 'seen' AND t.state = 'left' AND EXCLUDED.last_seen_at > t.last_seen_at THEN 'seen'
+                    ELSE t.state END,
+       display_name = CASE WHEN t.state = 'ignored' OR t.participant_username IS NOT NULL OR t.account_user_id IS NOT NULL THEN t.display_name
+                           ELSE COALESCE(t.display_name, EXCLUDED.display_name) END,
+       prompt_count   = CASE WHEN $13::boolean THEN EXCLUDED.prompt_count ELSE GREATEST(t.prompt_count, EXCLUDED.prompt_count) END,
+       last_prompt_at = CASE WHEN $13::boolean THEN EXCLUDED.last_prompt_at
+                             WHEN EXCLUDED.last_prompt_at IS NULL THEN t.last_prompt_at
+                             ELSE GREATEST(COALESCE(t.last_prompt_at, EXCLUDED.last_prompt_at), EXCLUDED.last_prompt_at) END,
+       blocked_until  = CASE WHEN $13::boolean THEN EXCLUDED.blocked_until
+                             WHEN EXCLUDED.blocked_until IS NULL THEN t.blocked_until
+                             ELSE GREATEST(COALESCE(t.blocked_until, EXCLUDED.blocked_until), EXCLUDED.blocked_until) END
+     WHERE t.first_seen_at > EXCLUDED.first_seen_at
+        OR t.last_seen_at < EXCLUDED.last_seen_at
+        OR (EXCLUDED.last_photo_at IS NOT NULL AND (t.last_photo_at IS NULL OR t.last_photo_at < EXCLUDED.last_photo_at))
+        OR (t.state <> 'ignored' AND ((EXCLUDED.state = 'left' AND t.state = 'seen' AND EXCLUDED.last_seen_at >= t.last_seen_at)
+                                      OR (EXCLUDED.state = 'seen' AND t.state = 'left' AND EXCLUDED.last_seen_at > t.last_seen_at)))
+        OR (t.state <> 'ignored' AND t.participant_username IS NULL AND t.account_user_id IS NULL AND t.display_name IS NULL AND EXCLUDED.display_name IS NOT NULL)
+        OR ($13::boolean AND (t.prompt_count IS DISTINCT FROM EXCLUDED.prompt_count OR t.last_prompt_at IS DISTINCT FROM EXCLUDED.last_prompt_at
+                              OR t.blocked_until IS DISTINCT FROM EXCLUDED.blocked_until))
+        OR (NOT $13::boolean AND (t.prompt_count < EXCLUDED.prompt_count
+              OR (EXCLUDED.last_prompt_at IS NOT NULL AND (t.last_prompt_at IS NULL OR t.last_prompt_at < EXCLUDED.last_prompt_at))
+              OR (EXCLUDED.blocked_until IS NOT NULL AND (t.blocked_until IS NULL OR t.blocked_until < EXCLUDED.blocked_until))))
+     RETURNING (xmax = 0) AS created`,
+    [identityRowId(), tripId, channel, senderKey, name, input.left === true ? "left" : "seen", first, last, input.lastPhotoAt ?? null, count,
+      input.lastPromptAt ?? null, input.blockedUntil ?? null, input.promptsAuthoritative === true],
+  ).catch((error: unknown) => {
+    if (sqlstate(error) === "23514") return null;
+    throw error;
+  });
+  if (result === null) return { kind: "rejected", reason: "check" };
+  if ((result.rowCount ?? 0) === 0) return { kind: "unchanged" };
+  return { kind: "written", created: result.rows[0]?.created === true };
 }
 
 // ── Removal and the roster ───────────────────────────────────────────────────────────────────────────────────────────

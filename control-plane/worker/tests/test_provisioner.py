@@ -811,6 +811,20 @@ class ProvisionerHappyPathTests(unittest.TestCase):
         result = self.worker.run_once()
         self.assertTrue(result)
 
+    def test_no_claimable_job_when_the_owner_asked_for_the_trip_to_be_deleted(self) -> None:
+        # docs/specs/sprint-10/x-trip-delete.md, AC-8. The approval is untouched and valid: the mark alone stops the claim.
+        def mark(value: str) -> None:
+            self.conn.execute(
+                f"UPDATE control_plane.trips SET deletion_requested_at = {value} WHERE id = %s", (self.fix["trip_id"],))
+            self.conn.commit()
+
+        mark("now()")
+        self.assertFalse(self.worker.run_once())
+        row = self.conn.execute("SELECT state FROM control_plane.jobs WHERE id = %s", (self.fix["job_id"],)).fetchone()
+        self.assertEqual(row["state"], "queued")
+        mark("NULL")
+        self.assertTrue(self.worker.run_once())
+
     def test_claim_cannot_win_a_race_against_a_suspend_still_mid_transaction(self) -> None:
         # The race the boundary review proved live (2026-10-03) against this
         # exact production path. Tested against _claim() directly (not

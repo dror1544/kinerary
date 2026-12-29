@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { OwnerApiError } from "./owner-api";
+import { documentStoreLine, sendRefusalsLine } from "./ops-api";
+import { plural, tripStateWords, whenOrNever } from "./words";
 import { liveApi, type HealthStatus, type LiveChange, type LiveHealth, type LiveMessage, type LiveSnapshot, type LiveTripRow } from "./live-api";
 
 /**
@@ -16,7 +18,7 @@ import { liveApi, type HealthStatus, type LiveChange, type LiveHealth, type Live
  * a number. The stream's own contribution is the feed of recent messages, the changes, the health words and the "live" light.
  */
 
-const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "never");
+const stamp = (value: string | null) => whenOrNever(value);
 const REFRESH_MS = 30_000;
 const THROTTLE_MS = 3_000;
 const FEED_MAX = 30;
@@ -36,16 +38,27 @@ const STATUS_LABEL: Record<HealthStatus, string> = { ok: "OK", degraded: "Degrad
 
 function describeChange(change: LiveChange): string {
   switch (change.kind) {
-    case "lifecycle": return `Now ${change.state.replace(/_/g, " ")}${change.suspended ? ", suspended" : ""}`;
+    case "lifecycle": return `Now ${tripStateWords(change.state).toLowerCase()}${change.suspended ? ", suspended" : ""}`;
     case "plan_change": return "The plan changed; the group was told";
     case "release_rolled": return `Release ${change.to} rolled: ${change.result}${change.failedStep ? ` (failed at ${change.failedStep})` : ""}`;
     case "admin_action": return `Operator action: ${change.action}`;
+    case "switch_changed": return describeSwitchChange(change);
   }
+}
+
+const SWITCH_SCOPE: Record<string, string> = { trip: "for this trip", all_trips: "for every trip", new_trips: "for new trips" };
+/** "Switch web_chat turned on for this trip". The server's field names are read in both spellings, and a missing one reads as nothing. */
+function describeSwitchChange(change: Extract<LiveChange, { kind: "switch_changed" }>): string {
+  const raw = change as unknown as Record<string, unknown>;
+  const name = typeof raw.switch === "string" ? raw.switch : typeof raw.name === "string" ? raw.name : "";
+  const on = typeof raw.on === "boolean" ? raw.on : raw.enabled === true;
+  const scope = typeof raw.scope === "string" ? SWITCH_SCOPE[raw.scope] : undefined;
+  return `Switch ${name || "(unnamed)"} turned ${on ? "on" : "off"}${scope ? ` ${scope}` : ""}`;
 }
 
 const ROLE_LABEL: Record<string, string> = { organizer: "an organizer", member: "a group member", unknown: "someone not linked to the trip" };
 /** "3 organizers, 8 members, 0 unknown": the split of a count by the sender's role, never a person. */
-const byRole = (c: { organizer: number; member: number; unknown: number }) => `${c.organizer} org · ${c.member} members · ${c.unknown} unknown`;
+const byRole = (c: { organizer: number; member: number; unknown: number }) => `${c.organizer} org · ${plural(c.member, "member")} · ${c.unknown} unknown`;
 
 const describeMessage = (m: LiveMessage): string => {
   const from = m.role ? ` from ${ROLE_LABEL[m.role]}` : "";
@@ -126,11 +139,13 @@ export default function LivePage() {
   }
 
   const data: LiveSnapshot | undefined = snapshot.data;
-  const health = streamHealth ?? data?.health ?? null;
-  const slugOf = (id: string) => data?.trips.find((t) => t.id === id)?.slug ?? id;
+  // A health frame from the stream is newer than the snapshot's, but it may not carry the two facts the relay records (the snapshot does).
+  const health = streamHealth ? { ...data?.health, ...streamHealth } : data?.health ?? null;
+  const slugOf = (id: string | null) => (id === null ? "All trips" : data?.trips.find((t) => t.id === id)?.slug ?? id);
   // The stream's changes first (newest), then the snapshot's, without the ones the stream already showed.
-  const seen = new Set(streamChanges.map((c) => `${c.kind}|${c.trip}|${c.at}`));
-  const timeline = [...streamChanges, ...(data?.changes ?? []).filter((c) => !seen.has(`${c.kind}|${c.trip}|${c.at}`))]
+  const changeKey = (c: LiveChange) => `${c.kind}|${c.trip}|${c.at}${c.kind === "switch_changed" ? `|${describeSwitchChange(c)}` : ""}`;
+  const seen = new Set(streamChanges.map(changeKey));
+  const timeline = [...streamChanges, ...(data?.changes ?? []).filter((c) => !seen.has(changeKey(c)))]
     .sort((a, b) => b.at.localeCompare(a.at)).slice(0, CHANGES_MAX);
 
   return (
@@ -156,11 +171,11 @@ export default function LivePage() {
 
       <h2>Recent messages</h2>
       {feed.length === 0 ? <p className="subtle">Nothing yet since this page opened. A message appears here within a few seconds of being sent; its words are never shown.</p> : (
-        <table aria-label="Recent messages">
+        <table className="owner-stack-table" aria-label="Recent messages">
           <thead><tr><th>When</th><th>Trip</th><th>Channel</th><th>What</th></tr></thead>
           <tbody>
             {feed.map((m) => (
-              <tr key={m.seq}><td>{new Date(m.at).toLocaleTimeString()}</td><td>{slugOf(m.trip)}</td><td>{CHANNEL_LABEL[m.channel] ?? m.channel}</td><td>{m.direction === "in" ? "In" : "Out"}: {describeMessage(m)}</td></tr>
+              <tr key={m.seq}><td data-label="When">{new Date(m.at).toLocaleTimeString()}</td><td data-label="Trip">{slugOf(m.trip)}</td><td data-label="Channel">{CHANNEL_LABEL[m.channel] ?? m.channel}</td><td className="stack-wide" data-label="What">{m.direction === "in" ? "In" : "Out"}: {describeMessage(m)}</td></tr>
             ))}
           </tbody>
         </table>
@@ -168,11 +183,11 @@ export default function LivePage() {
 
       <h2>Trip changes</h2>
       {timeline.length === 0 ? <p className="subtle">No changes in the last day.</p> : (
-        <table aria-label="Trip changes">
+        <table className="owner-stack-table" aria-label="Trip changes">
           <thead><tr><th>When</th><th>Trip</th><th>Change</th></tr></thead>
           <tbody>
             {timeline.map((c, index) => (
-              <tr key={`${c.kind}-${c.trip}-${c.at}-${index}`}><td>{stamp(c.at)}</td><td>{slugOf(c.trip)}</td><td>{describeChange(c)}</td></tr>
+              <tr key={`${c.kind}-${c.trip}-${c.at}-${index}`}><td data-label="When">{stamp(c.at)}</td><td data-label="Trip">{slugOf(c.trip)}</td><td className="stack-wide" data-label="Change">{describeChange(c)}</td></tr>
             ))}
           </tbody>
         </table>
@@ -183,7 +198,8 @@ export default function LivePage() {
 
 function ActiveTrips({ trips, now }: { trips: LiveTripRow[]; now: number }) {
   return (
-    <table aria-label="Active trips">
+    <div className="table-scroll">
+    <table className="owner-stack-table events-table" aria-label="Active trips">
       <thead>
         <tr><th>Trip</th><th>State</th><th>Release</th><th>Channel</th><th>Last in</th><th>Last out</th><th className="num">In, 5 min</th><th className="num">Out, 5 min</th><th className="num">In, today</th><th className="num">Out, today</th><th>Who wrote, today</th></tr>
       </thead>
@@ -191,8 +207,8 @@ function ActiveTrips({ trips, now }: { trips: LiveTripRow[]; now: number }) {
         {trips.flatMap((trip) => {
           const head = (
             <>
-              <td>{trip.slug}{trip.activeNow ? " ●" : ""}</td><td>{trip.state.replace(/_/g, " ")}</td>
-              <td>{trip.release ? `${trip.release.revision} (${trip.release.status})` : "unknown"}</td>
+              <td className="stack-title slug-cell" title={trip.slug}>{trip.slug}{trip.activeNow ? " ●" : ""}</td><td data-label="State">{tripStateWords(trip.state)}</td>
+              <td data-label="Release">{trip.release ? `${trip.release.revision} (${trip.release.status})` : "unknown"}</td>
             </>
           );
           if (trip.channels.length === 0) {
@@ -200,14 +216,15 @@ function ActiveTrips({ trips, now }: { trips: LiveTripRow[]; now: number }) {
           }
           return trip.channels.map((c, index) => (
             <tr key={`${trip.id}-${c.channel}`}>
-              {index === 0 ? head : <><td /><td /><td /></>}
-              <td>{CHANNEL_LABEL[c.channel] ?? c.channel}</td><td>{ago(c.lastInAt, now)}</td><td>{ago(c.lastOutAt, now)}</td>
-              <td className="num">{c.in5m}</td><td className="num">{c.out5m}</td><td className="num">{c.inToday}</td><td className="num">{c.outToday}</td><td className="subtle">{byRole(c.inTodayByRole)}</td>
+              {index === 0 ? head : <><td className="stack-title stack-repeat slug-cell"><span>{trip.slug}</span></td><td /><td /></>}
+              <td data-label="Channel">{CHANNEL_LABEL[c.channel] ?? c.channel}</td><td data-label="Last in">{ago(c.lastInAt, now)}</td><td data-label="Last out">{ago(c.lastOutAt, now)}</td>
+              <td className="num" data-label="In, 5 min">{c.in5m}</td><td className="num" data-label="Out, 5 min">{c.out5m}</td><td className="num" data-label="In, today">{c.inToday}</td><td className="num" data-label="Out, today">{c.outToday}</td><td className="subtle" data-label="Who wrote, today">{byRole(c.inTodayByRole)}</td>
             </tr>
           ));
         })}
       </tbody>
     </table>
+    </div>
   );
 }
 
@@ -232,15 +249,24 @@ function HealthPanel({ health, now }: { health: LiveHealth; now: number }) {
       detail: health.events.lastEventAt ? `newest message ${ago(health.events.lastEventAt, now)}` : "no message has been recorded: if trips are in use, assistant events are not being recorded (ASSISTANT_EVENTS_ENABLED on the relay)",
     },
   ];
+  // Two facts the relay records, each one line under the table, and only when there is something to say.
+  const store = documentStoreLine(health.documentStore);
+  const sends = sendRefusalsLine(health.systemSendRefusals);
   return (
     <>
       <h2>Health</h2>
-      <table aria-label="Health">
+      <table className="owner-stack-table" aria-label="Health">
         <thead><tr><th>Part</th><th>Status</th><th>Detail</th></tr></thead>
         <tbody>
-          {rows.map((r) => <tr key={r.name}><td>{r.name}</td><td>{STATUS_LABEL[r.status]}</td><td>{r.detail}</td></tr>)}
+          {rows.map((r) => <tr key={r.name}><td className="stack-title">{r.name}</td><td data-label="Status">{STATUS_LABEL[r.status]}</td><td className="stack-wide">{r.detail}</td></tr>)}
         </tbody>
       </table>
+      {store || sends ? (
+        <ul className="health-facts" aria-label="More health facts">
+          {store ? <li>{store}{health.documentStore?.at ? <span className="subtle"> since {ago(health.documentStore.at, now)}</span> : null}</li> : null}
+          {sends ? <li>{sends.text}{sends.detail ? <span className="subtle"> ({sends.detail})</span> : null}</li> : null}
+        </ul>
+      ) : null}
     </>
   );
 }

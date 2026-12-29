@@ -1421,10 +1421,12 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       const target = replyTo === null ? null : memberRow(replyTo);
       return replyTo !== null && !target ? { ok: false, missing: true } : { ok: true, conversation: null, target };
     }
-    // A private turn answered with no conversation: refused (409) when it is one the relay may answer, so the answer cannot fall into the room;
-    // a private row the relay may NOT touch (no companion, switch off, its author left) is 404 `reply_to_not_found` as it was in S1, so these
-    // routes still do not confirm that such a row exists (S5 boundary review, F2).
-    if (claimed === null) return turnRow(replyTo) ? { ok: false } : { ok: false, missing: true };
+    // A private turn answered with no conversation: ALWAYS refused (409), whatever the relay may still do with the row (no companion, the
+    // switch turned off, its author left). It used to be 404 `reply_to_not_found` for a row the relay may not touch, so as not to confirm the
+    // row; but the relay drops a reply target the site answers `reply_to_not_found` about and posts the answer to the ROOM, so that answer
+    // could reach everyone (boundary review 2026-12-26, F2: a trip whose switch went off after private turns). Confirming "a private row" to
+    // the relay, which named it, tells it no more than the gaps in seq already do (accepted in the same review).
+    if (claimed === null) return { ok: false };
     if (!turnIsPrivate || turnConversation !== claimed || !Number.isSafeInteger(claimed)) return { ok: false };
     const target = turnRow(replyTo);
     if (!target || target.conversation_id !== claimed) return { ok: false };
@@ -1525,6 +1527,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     let result;
     try {
       result = db.transaction(() => {
+        // A picture that names a PRIVATE row is refused, never "not found": the relay would post it to the room unattached (F2, as above).
+        if (replyTo !== null && (conversationOfStmt.get(replyTo)?.conversation_id ?? null) !== null) return { refused: true };
         const target = replyTo === null ? null : memberRow(replyTo);
         if (replyTo !== null && !target) return null;
         const now = new Date().toISOString();
@@ -1540,7 +1544,10 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { const raced = stored(); if (raced) return res.status(200).json({ seq: raced.seq }); }
       throw err;
     }
-    if (!result) { try { fs.unlinkSync(file); } catch { /* already gone */ } return res.status(404).json({ error: 'reply_to_not_found' }); }
+    if (!result || result.refused) {
+      try { fs.unlinkSync(file); } catch { /* already gone */ }
+      return result ? res.status(409).json(REFUSED_CONVERSATION) : res.status(404).json({ error: 'reply_to_not_found' });
+    }
     res.status(201).json(mapSent ? { ...result, map_stored: map !== null } : result);
   });
 

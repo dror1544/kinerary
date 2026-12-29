@@ -765,8 +765,10 @@ Any `FAIL` line means that gateway is not proven to be inside its profile: wait 
 minute and run it again, then read the log. `default` is what a gateway started without a
 profile says, and what a plain install says (not `none`: see "0007-profile-boundary" in the
 patches' README for the two rare states). The check reads whole log lines, so a log message
-with an embedded newline whose second line imitates the record would pass it; whether Hermes
-logs one at `gateway.run` INFO was not examined.
+with an embedded newline whose second line imitates the record would pass it, and a chat
+message that reaches the log can carry such a line. The record must therefore also fall inside
+the start window and the service must have been up for a minute: these narrow it to a message
+logged in the same seconds as the start, but do not rule it out.
 
 ### The fleet monitor — bootstrapped, not assembled
 
@@ -1720,6 +1722,72 @@ is strict, so an older api refuses a profile that carries it (the set-aside only
      page is not built. A new companion starts on the template's chain; an existing profile keeps its own `model` block.
    - **Before a rollback** to a release without this page nothing needs removing: the two variables are simply unread, and the
      migration is `compatible`.
+
+### Owner dashboard: every page, what turns it on, and what it shows while it is off
+
+This is the whole map, so a second deployment can switch every page on without reading code. Steps 1 to 8 above say how; this
+section says **which** variable or profile block, **on which process**, and **what the page shows until then**. A check
+(`control-plane/api/test/owner-runbook.test.ts`) fails when a switch the code reads is missing from the table below, or when a switch's
+row does not name the process that reads it.
+
+**A variable reaches a process only if that process's compose service names it.** The on/off switches (every `*_ENABLED` below, and `HERMES_ONESHOT_USAGE`) are read as exactly `1`: `"true"`, `"yes"` and the unset variable are all off (`ASSISTANT_EVENTS_ENABLED` alone also ignores surrounding spaces). `MODEL_CREDENTIAL_KEY_REF` is not an on/off switch but a secret reference naming the sealing key, and `KINERARY_COMPANION_MODEL_DELIVERY` is read in the rollout command's environment. Most processes say once at start whether a switch is on. After setting one, confirm the
+process really has it (`docker compose ... exec <service> printenv <NAME>` prints it, or prints nothing), and add a
+`NAME: ${NAME:-}` line to that service's `environment:` when the compose file does not already forward it. A variable set in the
+env file but not forwarded is off, and nothing says so but the process's own start-up line.
+
+**The switches.** Unset is off for all of them.
+
+| Switch | Set on | What it does | Needs |
+|---|---|---|---|
+| profile `owner` block (`owner.origin`) and `public_api.trust_proxy` | the api's architecture profile; `OWNER_HOST` on the portal container | Mounts `/v1/owner/*` and the sign-in, accounts, trips, keys and Announcements pages. Absent: every owner route answers 404. | steps 1 to 5 |
+| `USAGE_LEDGER_ENABLED` | the api, the relay, the worker and the interview service | Fills the usage ledger the Cost page, Coverage, the Helpfulness backup-model line, Profiles' limits and Alerts read. | the worker also needs the companion SSH settings (`COMPANION_USAGE_MINUTES` sets its pace) |
+| `HERMES_ONESHOT_USAGE` | the api, the relay and the interview service | Records the Hermes one-shot calls with token counts instead of as "unknown". | a Hermes that knows `chat --format stream-json` |
+| `OWNER_LIVE_ENABLED` | the api and the relay | Mounts the Live page's routes and makes the relay write the heartbeat the page's health facts read. | `ASSISTANT_EVENTS_ENABLED` on the relay, for the messages |
+| `ASSISTANT_EVENTS_ENABLED` | the relay | Records assistant events (counts and closed words, never text): the Live page's messages and the Helpfulness scorecards. | |
+| `MODEL_CREDENTIAL_KEY_REF` | the api and the relay (the same key on both) | The key provider credentials saved on the Models page are sealed under. | step 8; also needed by the daily provider check |
+| `KINERARY_COMPANION_MODEL_DELIVERY` | the environment of the rollout command (`trip-rollout.py execute`), not a container | The companion step writes the saved model chain into a companion's profile. | a chain saved on the Models page |
+| `STRATEGY_PROFILES_ENABLED` | the relay | The relay serves strategy profiles and checks usage limits before a call. | `USAGE_LEDGER_ENABLED` on the relay, or nothing is counted |
+| `OWNER_PROVIDER_CHECKS_ENABLED` | the api | A daily check of each saved provider key (a status code, never the response). | `MODEL_CREDENTIAL_KEY_REF` |
+| `OWNER_ALERTS_ENABLED` | the api | Evaluates the budget alerts and queues one notice per alert. | `USAGE_LEDGER_ENABLED`; a chat for the notice (the operator notices chat, else the owner's private chat), or the alert is written and not sent |
+| `OWNER_OPERATIONS_ENABLED` | the api | Mounts `/v1/owner/ops/*`: retry, suspend, resume, one trip's feature switch, sign-up decisions. | |
+| `OWNER_PASSWORD_RESET_ENABLED` | the api | Mounts `POST /v1/owner/accounts/:id/password-reset` and shows the button on an account's page. | `web.email_provider` (a real one: a log-only mailer counts as none, except on a development stack) and `owner.announcements.address_key_secret_ref` |
+
+**The pages.**
+
+| Page | Turned on by | What it shows while that is off |
+|---|---|---|
+| Sign in, API keys | the `owner` block | Without the block the host answers 404 and `/owner` shows its not-found page. |
+| Accounts, Trips | the `owner` block | Always on with the block. An account's page offers **Send a password reset** only with `OWNER_PASSWORD_RESET_ENABLED` and a readable address (see below). |
+| Cost, Coverage | `USAGE_LEDGER_ENABLED` | "Nothing has been recorded yet", with the variable named; Coverage says no companion has been checked. Prices can still be set. |
+| Alerts (on Cost) | `OWNER_ALERTS_ENABLED` | "Alerts are off on this server. Nothing is checked or sent." Thresholds can still be saved. |
+| Live | `OWNER_LIVE_ENABLED` | "The live view is off on this server", and the routes answer 404. Messages need `ASSISTANT_EVENTS_ENABLED` too. |
+| Announcements | the `owner.announcements` block (step 7) | The page works; each channel without its settings says so, and a send that cannot work is refused 409, never queued. |
+| Flights | the flight provider keys on the api | "The flight service is not running", with the reason. |
+| Models (keys) | `MODEL_CREDENTIAL_KEY_REF` | The chain editor works; saving a key answers 503 and says so. |
+| Models (companions) | `KINERARY_COMPANION_MODEL_DELIVERY` | The saved chain is kept; nothing is written to a companion's profile. |
+| Models (provider status) | `OWNER_PROVIDER_CHECKS_ENABLED` | The ledger's last-24-hours facts and the last check made by hand; no daily check runs. |
+| Profiles, and limits on an account | `STRATEGY_PROFILES_ENABLED` | "Limits are saved but not enforced: the switch is off on the relay." |
+| Helpfulness | `ASSISTANT_EVENTS_ENABLED` | "No messages to the assistant were recorded in this period." |
+| Operations, and a trip's operations | `OWNER_OPERATIONS_ENABLED` | "Operations are switched off on this server"; a trip's page draws no operations section. |
+
+**Send a password reset (F8).** With `OWNER_PASSWORD_RESET_ENABLED=1`, a signed-in owner (a session; **no API key of any scope**) can send a
+person the same email the person gets from "Forgot password". It is the portal's own function, so the mail, the one-hour link, and the
+per-address and global send limits are the self-service ones; the link's base is `web.public_origin`, never anything from the owner's
+request. The owner never sees an address, a link or a password, and the audit row (`owner.accounts.password_reset`) holds the account id and
+an outcome word. One reset per account per 15 minutes from this page, counted from the audit table, so it survives a restart. **It can send
+only to an account whose address this deployment can read**: the control plane keeps an address only as a digest, except an organizer's,
+stored encrypted under `owner.announcements.address_key_secret_ref` and captured at the organizer's next sign-in. Anyone else, and any
+organizer who has not signed in since that key was set, answers 409 `NO_EMAIL_SIGN_IN` and the page offers no button. With no mailer or no
+key the route answers 503 and the boot log says which. The mail is in English.
+
+**The shared admin key (`CONTROL_PLANE_ADMIN_KEY`) and the operator key.** Both are compared in constant time. After ten wrong keys from
+one client address inside a minute, that address's wrong keys are answered 429 `RATE_LIMITED` for the rest of the minute. **The right
+key is never refused**, so nobody who shares an address with the administrator can lock them out; a right key, or no key at all,
+never counts as a wrong one. That makes the key's length the real protection: **each key must be long and random (32 characters or
+more)**, and the api says so at start when one is shorter. The counters live in the api's memory and a restart clears them. The `/admin` page and the shared
+key remain until the owner decides to retire them; until then, **take `/v1/admin/` and `/internal/operator/` off any host the public can
+reach**: which paths a public host forwards is the ingress's configuration, and neither the key nor the limit is a reason to leave
+them open. The `/admin` page reaches `/v1/admin/` through the same host it is served from, so once those paths are off a public host the page works only from the private side. Check from outside that those paths answer 404 on the public host, and from the private side that they still answer 401 with no key.
 
 ## Upgrades and rollback
 

@@ -153,17 +153,25 @@ export async function correctIntake(
     // worker finishing a build (`_complete`) holds its job row first and
     // `trips` last, so this statement queues behind it and the two never wait
     // on each other. Locks nothing when the trip has no live job.
-    const lockedJobs = await client.query<{ id: string }>(
-      `SELECT id FROM control_plane.jobs
+    const lockedJobs = await client.query<{ id: string; live: boolean }>(
+      `SELECT id, (state IN ('leased', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at > now()) AS live FROM control_plane.jobs
        WHERE trip_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled')
        FOR UPDATE`,
       [tripId],
     );
     const lockedJobIds = new Set(lockedJobs.rows.map((j) => j.id));
 
+    // A worker is building this trip right now. Cancelling its row would not stop it: it would go on and deploy a trip nothing shows as busy
+    // any more, even one whose deletion was requested meanwhile. Answered as "mid-build", and BEFORE `trips` is asked for: on a first build the
+    // worker holds that row for the whole deploy and then wants the job row held here, which is a deadlock the finished build could lose.
+    if (lockedJobs.rows.some((j) => j.live)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "INVALID_STATE" };
+    }
+
     // 2. `trips`, and the existence / state decision under it.
-    const tripRow = await client.query<{ lifecycle_state: string }>(
-      "SELECT lifecycle_state FROM control_plane.trips WHERE id = $1 FOR UPDATE",
+    const tripRow = await client.query<{ lifecycle_state: string; deletion_requested_at: Date | null }>(
+      "SELECT lifecycle_state, deletion_requested_at FROM control_plane.trips WHERE id = $1 FOR UPDATE",
       [tripId],
     );
     const trip = tripRow.rows[0];
@@ -171,7 +179,7 @@ export async function correctIntake(
       await client.query("ROLLBACK");
       return { ok: false, reason: "TRIP_NOT_FOUND" };
     }
-    if (!CORRECTABLE_STATES.has(trip.lifecycle_state)) {
+    if (!CORRECTABLE_STATES.has(trip.lifecycle_state) || trip.deletion_requested_at !== null) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "INVALID_STATE" };
     }

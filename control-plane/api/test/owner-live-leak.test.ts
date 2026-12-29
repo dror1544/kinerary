@@ -149,7 +149,7 @@ describe("the live view serves no text, name, number or identifier of a person",
     assert.deepEqual(keysOf("hello"), ["cursor,heartbeatMs,resumed"]);
     assert.deepEqual(keysOf("heartbeat"), ["at"]);
     const healthKeys = [...new Set(stream.of("health").map((f) => Object.keys(f.data as object).sort().join(",")))];
-    assert.deepEqual(healthKeys, ["at,database,events,gateways,relay,whatsappBridge"]);
+    assert.deepEqual(healthKeys, ["at,database,documentStore,events,gateways,relay,systemSendRefusals,whatsappBridge"]);
     // The vocabulary of every closed field: nothing outside it.
     for (const f of stream.of("message")) {
       const m = f.data as { channel: string; direction: string; trip: string };

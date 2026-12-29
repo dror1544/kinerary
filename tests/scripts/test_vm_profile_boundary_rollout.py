@@ -541,6 +541,8 @@ class TheUndo(RolloutCase):
         self.assertEqual(self.undo_of(text, "trip-b")[0][-3:], ["set", "terminal.cwd", "/srv/o'ne two"])
 
     def test_a_run_stopped_right_after_the_write_leaves_the_undo_and_says_what_is_unfinished(self) -> None:
+        # A shell starts a background job (`... &`) with Ctrl-C ignored: this test must not depend on how it was started.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         for number, stop in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
             name = f"trip-{number}"
             self.vm.profile(name)
