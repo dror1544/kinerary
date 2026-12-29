@@ -23,7 +23,7 @@ function hasAnswers(data: AnswerStore | null | undefined): data is AnswerStore {
 
 export type GeneratePlanResult =
   | { ok: true; planId: string; planDigest: string; releaseId: string; jobId: string }
-  | { ok: false; reason: "TRIP_NOT_CONFIRMED" | "NO_INTAKE_VERSION" | "NO_COMPATIBLE_RELEASE" | "PLAN_ALREADY_PENDING" | "ORGANIZER_NOT_ON_ROSTER" };
+  | { ok: false; reason: "TRIP_NOT_CONFIRMED" | "NO_INTAKE_VERSION" | "NO_COMPATIBLE_RELEASE" | "PLAN_ALREADY_PENDING" | "ORGANIZER_NOT_ON_ROSTER" | "TRIP_DELETION_REQUESTED" };
 
 /**
  * Creates a provisioning plan from the trip's latest confirmed intake.
@@ -195,11 +195,17 @@ export async function generatePlan(
     // re-read of `jobs` (not a second `FOR UPDATE` — see trip-clear.ts for
     // why) sees the job this INSERT is about to create and refuses to
     // proceed instead of clearing a trip whose provisioning just started.
-    const lockedTrip = await client.query<{ lifecycle_state: string }>(
-      "SELECT lifecycle_state FROM control_plane.trips WHERE id = $1 FOR UPDATE",
+    const lockedTrip = await client.query<{ lifecycle_state: string; deletion_requested_at: Date | null }>(
+      "SELECT lifecycle_state, deletion_requested_at FROM control_plane.trips WHERE id = $1 FOR UPDATE",
       [tripId],
     );
     const locked = lockedTrip.rows[0];
+    // The owner asked for this trip to be deleted (trip-deletion-request.ts): nothing starts building it from then on. Read under the same
+    // lock, for the same reason as the lifecycle state.
+    if (locked && locked.deletion_requested_at !== null) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "TRIP_DELETION_REQUESTED" };
+    }
     if (!locked || locked.lifecycle_state !== "intake_confirmed") {
       await client.query("ROLLBACK");
       // Same reasoning as the unlocked racedPlan re-check above: a trip that
@@ -259,6 +265,7 @@ export type RetryProvisionResult =
       reason:
         | "TRIP_NOT_FOUND"
         | "TRIP_RETIRED"
+        | "TRIP_DELETION_REQUESTED"
         | "NOT_RETRYABLE_STATE"
         | "PROVISION_IN_PROGRESS"
         | "TRIP_NOT_CONFIRMED"
@@ -343,8 +350,8 @@ export async function retryProvision(
 
     // 2. `trips` LAST of the contended rows. The existence and state checks
     // are made HERE, under this lock, so the decision is taken under it.
-    const tripRow = await client.query<{ lifecycle_state: string; slug: string }>(
-      "SELECT lifecycle_state, slug FROM control_plane.trips WHERE id = $1 FOR UPDATE",
+    const tripRow = await client.query<{ lifecycle_state: string; slug: string; deletion_requested_at: Date | null }>(
+      "SELECT lifecycle_state, slug, deletion_requested_at FROM control_plane.trips WHERE id = $1 FOR UPDATE",
       [tripId],
     );
     const trip = tripRow.rows[0];
@@ -360,6 +367,11 @@ export async function retryProvision(
     if (trip.slug.startsWith(RETIRED_SLUG_PREFIX)) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "TRIP_RETIRED" };
+    }
+    // Being deleted: refused before anything is superseded (trip-deletion-request.ts).
+    if (trip.deletion_requested_at !== null) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "TRIP_DELETION_REQUESTED" };
     }
     if (!RETRYABLE_STATES.has(trip.lifecycle_state)) {
       await client.query("ROLLBACK");

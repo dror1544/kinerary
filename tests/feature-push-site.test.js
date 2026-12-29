@@ -252,6 +252,8 @@ describe('the overlay: the pushed value wins over the boot block; absent keeps t
     try {
       const res = await t.push({ web_chat: true });
       assert.ok(!res.text.includes('web_chat') && !res.text.includes(TRIP_ID));
+      // The line travels through the child's stdout pipe, so it can arrive after the HTTP answer.
+      for (let i = 0; i < 100 && !t.log().includes('feature_push.applied'); i++) await new Promise((r) => setTimeout(r, 50));
       const log = t.log();
       assert.ok(!log.includes(EXCHANGE_KEY) && !log.includes(AGENT_KEY));
       assert.ok(!log.includes('web_chat') && !log.includes(TRIP_ID), 'the server log names no switch and no trip id for a push');

@@ -225,6 +225,11 @@ export interface SendAction {
    * (relay/web/outbound.ts). A hint, never an authority: it can only make a send MORE restricted.
    */
   threadId?: string;
+  /**
+   * The scheduled job this send delivers (`metadata.job_id`, set by Hermes' scheduler on its delivery frame, never by a model-facing tool),
+   * when it is well formed. Only the private-chat reminder reroute reads it: a send without it is never rerouted (connector.ts).
+   */
+  jobId?: string;
 }
 
 export interface EditAction {
@@ -377,6 +382,14 @@ function isThreadHint(metadata: unknown): boolean {
   return typeof id === "string" && id.length > 0 && id.length <= 64;
 }
 
+/** A scheduler job id: Hermes makes it with `uuid4().hex[:12]`; anything else (missing, empty, "unknown", another shape) is not one. */
+export const SCHEDULED_JOB_ID = /^[0-9a-f]{12}$/;
+function scheduledJobId(metadata: unknown): string | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
+  const id = (metadata as Record<string, unknown>).job_id;
+  return typeof id === "string" && SCHEDULED_JOB_ID.test(id) ? id : undefined;
+}
+
 export function parseOutboundAction(raw: unknown): OutboundAction | null {
   if (typeof raw !== "object" || raw === null) return null;
   const action = raw as Record<string, unknown>;
@@ -393,6 +406,7 @@ export function parseOutboundAction(raw: unknown): OutboundAction | null {
             content: action.content,
             reply_to: typeof action.reply_to === "string" ? action.reply_to : undefined,
             ...(isThreadHint(action.metadata) ? { threadId: (action.metadata as Record<string, unknown>).thread_id as string } : {}),
+            ...(scheduledJobId(action.metadata) ? { jobId: scheduledJobId(action.metadata)! } : {}),
             expectsReply: statesExpectsReply(action.metadata)
               ? readsExpectsReply(action.metadata)
               : looksLikeAQuestion(action.content),

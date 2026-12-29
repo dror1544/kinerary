@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { CoverageSection } from "./CoverageSection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import kineraryLogo from "../assets/brand/logo.svg";
 import NotFoundPage from "../pages/NotFoundPage";
 import {
@@ -9,13 +9,24 @@ import {
   type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary, type OwnerCostSource, type OwnerUsageGroup, type OwnerUsageMeasures,
 } from "./owner-api";
 import { QrCode } from "./QrCode";
+import { money } from "./money";
+import { plural, tripStateWords, whenOrNever } from "./words";
+import { dayLabel } from "./cost-chart-model";
+import { CostChart } from "./CostChart";
+import { AccountReset } from "./AccountReset";
+import { readPasswordReset } from "./account-reset-api";
 import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
 import ModelsPage from "./ModelsPage";
 import ProfilesPage from "./ProfilesPage";
+import HelpfulnessPage from "./HelpfulnessPage";
+import HelpfulnessTripPage from "./HelpfulnessTripPage";
 import { AccountStrategy, TripStrategy } from "./StrategySections";
 import { ScopedModels, useScopedModels } from "./ScopedModels";
+import AlertsSection from "./AlertsSection";
+import OperationsPage from "./OperationsPage";
+import TripOperations from "./TripOperations";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -27,7 +38,7 @@ import { ScopedModels, useScopedModels } from "./ScopedModels";
  * enrolment page asks for the password again together with the one-time code; nothing typed at sign-in is carried over.
  */
 
-const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "never");
+const stamp = (value: string | null) => whenOrNever(value);
 
 export default function OwnerApp() {
   const session = useQuery({ queryKey: ["owner-session"], queryFn: ownerApi.session, retry: false, staleTime: 60_000 });
@@ -48,6 +59,9 @@ export default function OwnerApp() {
         <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
         <Route path="trips/:id" element={<Protected owner={owner}><TripPage /></Protected>} />
+        <Route path="operations" element={<Protected owner={owner}><OperationsPage /></Protected>} />
+        <Route path="helpfulness" element={<Protected owner={owner}><HelpfulnessPage /></Protected>} />
+        <Route path="helpfulness/trips/:id" element={<Protected owner={owner}><HelpfulnessTripPage /></Protected>} />
         <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
@@ -73,35 +87,65 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
   }
   return (
     <div className="product-shell owner-shell">
-      <header className="product-header">
-        <span className="brand"><img className="brand-lockup" src={kineraryLogo} alt="Kinerary" /></span>
-        <nav className="dashboard-nav owner-nav" aria-label="Owner">
-          <div className="owner-nav-group" role="group" aria-label="Monitor">
-            <span className="owner-nav-label" aria-hidden="true">Monitor</span>
-            <NavLink to="/owner/live">Live</NavLink>
-            <NavLink to="/owner/trips">Trips</NavLink>
-            <NavLink to="/owner/accounts">Accounts</NavLink>
-          </div>
-          <div className="owner-nav-group" role="group" aria-label="Money">
-            <span className="owner-nav-label" aria-hidden="true">Money</span>
-            <NavLink to="/owner/cost">Cost</NavLink>
-            <NavLink to="/owner/flights">Flights</NavLink>
-          </div>
-          <div className="owner-nav-group" role="group" aria-label="Settings">
-            <span className="owner-nav-label" aria-hidden="true">Settings</span>
-            <NavLink to="/owner/models">Models</NavLink>
-            <NavLink to="/owner/profiles">Profiles</NavLink>
-            <NavLink to="/owner/announcements">Announcements</NavLink>
-            <NavLink to="/owner/keys">API keys</NavLink>
-          </div>
-          <div className="owner-nav-user">
-            <span>{owner.username}</span>
-            <button className="text-button" onClick={() => void signOut()}>Sign out</button>
-          </div>
-        </nav>
-      </header>
+      <OwnerHeader username={owner.username} onSignOut={() => void signOut()} />
       <main className="dashboard-main">{children}</main>
     </div>
+  );
+}
+
+const NAV_GROUPS: Array<{ label: string; links: Array<{ to: string; label: string }> }> = [
+  { label: "Monitor", links: [{ to: "live", label: "Live" }, { to: "trips", label: "Trips" }, { to: "accounts", label: "Accounts" }, { to: "operations", label: "Operations" }, { to: "helpfulness", label: "Helpfulness" }] },
+  { label: "Money", links: [{ to: "cost", label: "Cost" }, { to: "flights", label: "Flights" }] },
+  { label: "Settings", links: [{ to: "models", label: "Models" }, { to: "profiles", label: "Profiles" }, { to: "announcements", label: "Announcements" }, { to: "keys", label: "API keys" }] },
+];
+
+/** The name of the page the owner is on, from the first part of the address, so a trip's own page reads "Trips". */
+export function currentPageName(pathname: string): string | null {
+  const first = pathname.split("/").filter(Boolean)[1];
+  for (const group of NAV_GROUPS) for (const link of group.links) if (link.to === first) return link.label;
+  return null;
+}
+
+/**
+ * The owner's header. Wide, it is the three link groups and the user line, as it always was. Under 640 px (the stylesheet decides) the
+ * links are folded behind one "Menu" button that names the current page; the nav stays in the page and is only hidden, so the wide layout
+ * is untouched. The menu opens on the button and closes when a link is chosen, when the address changes, and on Escape.
+ */
+function OwnerHeader({ username, onSignOut }: { username: string; onSignOut: () => void }) {
+  const { pathname } = useLocation();
+  const [open, setOpen] = useState(false);
+  const here = currentPageName(pathname);
+  useEffect(() => { setOpen(false); }, [pathname]);
+  return (
+    <header
+      className="product-header"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && open) { setOpen(false); document.getElementById("owner-menu-button")?.focus(); }
+      }}
+    >
+      <span className="brand"><img className="brand-lockup" src={kineraryLogo} alt="Kinerary" /></span>
+      <button
+        id="owner-menu-button" type="button" className="owner-menu-button" aria-expanded={open} aria-controls="owner-nav"
+        onClick={() => setOpen((value) => !value)}
+      >
+        Menu{here ? <span className="owner-menu-here"> · {here}</span> : null}
+      </button>
+      <nav
+        id="owner-nav" className={`dashboard-nav owner-nav${open ? " owner-nav-open" : ""}`} aria-label="Owner"
+        onClick={(event) => { if ((event.target as HTMLElement).closest("a")) setOpen(false); }}
+      >
+        {NAV_GROUPS.map((group) => (
+          <div key={group.label} className="owner-nav-group" role="group" aria-label={group.label}>
+            <span className="owner-nav-label" aria-hidden="true">{group.label}</span>
+            {group.links.map((link) => <NavLink key={link.to} to={`/owner/${link.to}`}>{link.label}</NavLink>)}
+          </div>
+        ))}
+        <div className="owner-nav-user">
+          <span>{username}</span>
+          <button className="text-button" onClick={onSignOut}>Sign out</button>
+        </div>
+      </nav>
+    </header>
   );
 }
 
@@ -263,6 +307,9 @@ function Loading({ query, label }: { query: { isPending: boolean; isError: boole
   return null;
 }
 
+/** "Ready, private (active)"; a trip whose state is already "active" says it once. */
+const stateWithUse = (state: string, active: boolean) => `${tripStateWords(state)}${active && state !== "active" ? " (active)" : ""}`;
+
 function AccountsPage() {
   const accounts = useQuery({ queryKey: ["owner-accounts"], queryFn: ownerApi.accounts });
   const rows: OwnerAccountSummary[] = accounts.data?.accounts ?? [];
@@ -271,13 +318,13 @@ function AccountsPage() {
       <div className="page-title"><div><p className="eyebrow">Every account</p><h1>Accounts</h1></div></div>
       <Loading query={accounts} label="accounts" />
       {accounts.data && (rows.length === 0 ? <p>No accounts yet.</p> : (
-        <table>
+        <table className="owner-stack-table" aria-label="Accounts">
           <thead><tr><th>Account</th><th>Created</th><th className="num">Trips</th><th className="num">Active trips</th><th>Last activity</th></tr></thead>
           <tbody>
             {rows.map((account) => (
               <tr key={account.id}>
-                <td><Link to={`/owner/accounts/${account.id}`}>{account.displayName}</Link></td>
-                <td>{stamp(account.createdAt)}</td><td className="num">{account.tripCount}</td><td className="num">{account.activeTripCount}</td><td>{stamp(account.lastActivityAt)}</td>
+                <td className="stack-title"><Link to={`/owner/accounts/${account.id}`}>{account.displayName}</Link></td>
+                <td data-label="Created">{stamp(account.createdAt)}</td><td className="num" data-label="Trips">{account.tripCount}</td><td className="num" data-label="Active trips">{account.activeTripCount}</td><td data-label="Last activity">{stamp(account.lastActivityAt)}</td>
               </tr>
             ))}
           </tbody>
@@ -300,13 +347,14 @@ function AccountPage() {
       <Loading query={account} label="the account" />
       {account.data && (
         <>
-          <p>{account.data.tripCount} trips, {account.data.activeTripCount} active. Created {stamp(account.data.createdAt)}. Last activity {stamp(account.data.lastActivityAt)}.</p>
+          <p>{plural(account.data.tripCount, "trip")}, {account.data.activeTripCount} active. Created {stamp(account.data.createdAt)}. Last activity {stamp(account.data.lastActivityAt)}.</p>
+          <AccountReset accountId={id} facts={readPasswordReset(account.data)} />
           {account.data.trips.length === 0 ? <p>No trips.</p> : (
-            <table>
+            <table className="owner-stack-table" aria-label="Trips of this account">
               <thead><tr><th>Trip</th><th>State</th><th>Role</th><th>Last activity</th></tr></thead>
               <tbody>
                 {account.data.trips.map((trip) => (
-                  <tr key={trip.id}><td><Link to={`/owner/trips/${trip.id}`}>{trip.slug}</Link></td><td>{trip.state}{trip.active ? " (active)" : ""}</td><td>{trip.role}</td><td>{stamp(trip.lastActivityAt)}</td></tr>
+                  <tr key={trip.id}><td className="stack-title slug-cell"><Link to={`/owner/trips/${trip.id}`} title={trip.slug}>{trip.slug}</Link></td><td data-label="State">{stateWithUse(trip.state, trip.active)}</td><td data-label="Role">{trip.role}</td><td data-label="Last activity">{stamp(trip.lastActivityAt)}</td></tr>
                 ))}
               </tbody>
             </table>
@@ -332,18 +380,20 @@ function TripsPage() {
       <div className="page-title"><div><p className="eyebrow">Every trip</p><h1>Trips</h1></div></div>
       <Loading query={trips} label="trips" />
       {trips.data && (rows.length === 0 ? <p>No trips yet.</p> : (
-        <table>
+        <div className="table-scroll">
+        <table className="owner-stack-table trips-table" aria-label="Trips">
           <thead><tr><th>Trip</th><th>State</th><th>Owner</th><th className="num">Members</th><th>Channels</th><th>Last activity</th></tr></thead>
           <tbody>
             {rows.map((trip) => (
               <tr key={trip.id}>
-                <td><Link to={`/owner/trips/${trip.id}`}>{trip.slug}</Link></td><td>{trip.state}{trip.active ? " (active)" : ""}</td>
-                <td>{trip.owner ? <Link to={`/owner/accounts/${trip.owner.id}`}>{trip.owner.displayName}</Link> : "—"}</td>
-                <td className="num">{trip.memberCount}</td><td>{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td>{stamp(trip.lastActivityAt)}</td>
+                <td className="stack-title slug-cell"><Link to={`/owner/trips/${trip.id}`} title={trip.slug}>{trip.slug}</Link></td><td data-label="State">{stateWithUse(trip.state, trip.active)}</td>
+                <td data-label="Owner">{trip.owner ? <Link to={`/owner/accounts/${trip.owner.id}`}>{trip.owner.displayName}</Link> : "—"}</td>
+                <td className="num" data-label="Members">{trip.memberCount}</td><td data-label="Channels">{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td data-label="Last activity">{stamp(trip.lastActivityAt)}</td>
               </tr>
             ))}
           </tbody>
         </table>
+        </div>
       ))}
     </>
   );
@@ -360,8 +410,10 @@ function TripPage() {
         <Link className="text-button" to="/owner/trips">All trips</Link>
       </div>
       {view.isPending || view.isError ? <Loading query={view} label="the trip" /> : (
-        <p>State: {view.data.retired ? "retired" : view.data.state ?? "unknown"}.</p>
+        <p>State: {view.data.retired ? "Retired" : tripStateWords(view.data.state)}.</p>
       )}
+      <p><Link to={`/owner/helpfulness/trips/${encodeURIComponent(id)}`}>Helpfulness scorecard for this trip</Link></p>
+      <TripOperations tripId={id} label={view.data?.label ?? id} />
       <TripStrategy id={id} />
       <ScopedModels scope="trip" id={id} />
       <UsageSection
@@ -381,24 +433,6 @@ const GROUP_TABS: Array<{ by: OwnerUsageGroup; label: string }> = [
 ];
 const day = (date: Date) => date.toISOString().slice(0, 10);
 const count = (value: number) => value.toLocaleString("en-US");
-
-/** Dollars, or the word "unknown". A null cost is never shown as $0: nothing could be priced, which is not the same as free. */
-function money(cost: string | null): string {
-  if (cost === null) return "unknown";
-  // Formatted from the exact decimal string the API sends, never through a float: a total past 2^53 cents would otherwise read as a
-  // different number. Two decimals (four under a dollar), rounded half up on the digits themselves.
-  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(cost);
-  if (!match) return "unknown";
-  const [, sign = "", whole = "0", fraction = ""] = match;
-  const places = BigInt(whole) === 0n ? 4 : 2;
-  const scaled = BigInt(whole + fraction.slice(0, places).padEnd(places, "0")) + ((fraction[places] ?? "0") >= "5" ? 1n : 0n);
-  if (scaled === 0n && /[1-9]/.test(whole + fraction)) return "<$0.0001";
-  const digits = scaled.toString().padStart(places + 1, "0");
-  const integer = digits.slice(0, -places).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  // Under a dollar the trailing zeros of the four places go, but never below two: $0.016, $0.50.
-  const decimals = digits.slice(-places).replace(/0+$/, "").padEnd(2, "0");
-  return `${sign === "-" && scaled !== 0n ? "-" : ""}$${integer}.${decimals}`;
-}
 
 const SOURCE_WORDS: Record<OwnerCostSource, { short: string; long: string }> = {
   reported: { short: "reported", long: "the providers reported this cost on the calls" },
@@ -428,7 +462,7 @@ function costBreakdown(totals: OwnerUsageMeasures): string | null {
     totals.computedCalls ? `${totals.computedCalls} worked out from the price table` : null,
     totals.unpricedCalls ? `${totals.unpricedCalls} unknown` : null,
   ].filter((part): part is string => part !== null);
-  return parts.length === 0 ? null : `Of ${totals.calls} calls: ${parts.join(", ")}.`;
+  return parts.length === 0 ? null : `Of ${plural(totals.calls, "call")}: ${parts.join(", ")}.`;
 }
 
 /** The last 30 days of the usage report for one account or one trip, split as asked. The Cost page's own figures and cells, no new API. */
@@ -485,6 +519,17 @@ function UsageBreakdown({ breakdown, period, filter, withTotals }: {
   );
 }
 
+/** The children as they are, or behind a closed "Show the table" when `folded`. */
+function FoldedWhen({ folded, children }: { folded: boolean; children: ReactNode }) {
+  if (!folded) return <>{children}</>;
+  return (
+    <details className="alerts-card ops-details cost-table-fold">
+      <summary>Show the table</summary>
+      <div className="alerts-body">{children}</div>
+    </details>
+  );
+}
+
 function CostPage() {
   const [by, setBy] = useState<OwnerUsageGroup>("service");
   const [from, setFrom] = useState(() => day(new Date(Date.now() - 29 * 86_400_000)));
@@ -493,22 +538,27 @@ function CostPage() {
   const [user, setUser] = useState<{ id: string; label: string } | null>(null);
   const report = useQuery({
     queryKey: ["owner-usage", by, from, to, trip?.id ?? null, user?.id ?? null],
-    queryFn: () => ownerApi.usage({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null }),
+    // One row per day of a range up to 400 days, which is more than the server's default page of 100: ask for all of them, so the chart
+    // never draws a later day as an empty one. The other groupings keep the default.
+    queryFn: () => ownerApi.usage({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null, ...(by === "day" ? { limit: 400 } : {}) }),
     retry: false,
   });
   const prices = useQuery({ queryKey: ["owner-prices"], queryFn: ownerApi.prices });
   const data = report.data;
   const heading = { trip: "Trip", service: "Service", user: "User", model: "Model", day: "Day" }[by];
+  // The day-by-day chart carries the same numbers as the day table, so the table folds away under it (at every width) until it is asked for.
+  const chartShown = by === "day" && data !== undefined && data.rows.length > 0 && !data.truncated;
 
   return (
     <>
       <div className="page-title"><div><p className="eyebrow">Tokens and dollars, read-only</p><h1>Cost</h1></div></div>
-      <div className="dashboard-nav" role="tablist" aria-label="Group by">
+      <AlertsSection />
+      <div className="dashboard-nav owner-tabs" role="tablist" aria-label="Group by">
         {GROUP_TABS.map((tab) => (
           <button key={tab.by} role="tab" aria-selected={by === tab.by} className="text-button" onClick={() => setBy(tab.by)}>{tab.label}</button>
         ))}
       </div>
-      <form className="compact-form" onSubmit={(event) => event.preventDefault()}>
+      <form className="compact-form cost-range" aria-label="Period" onSubmit={(event) => event.preventDefault()}>
         <label>From<input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} /></label>
         <label>To<input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} /></label>
       </form>
@@ -538,30 +588,32 @@ function CostPage() {
           {costBreakdown(data.totals) && <p className="subtle">{costBreakdown(data.totals)}</p>}
           {data.totals.unpricedCalls > 0 && (
             <p className="subtle">
-              {data.totals.unpricedCalls} calls have no cost: the provider reported none, and there is no price for their model at that time (or no token counts)
+              {plural(data.totals.unpricedCalls, "call")} {data.totals.unpricedCalls === 1 ? "has" : "have"} no cost: the provider reported none and no price covers the model
               {data.unpricedModels.length > 0 && <>: {data.unpricedModels.map((m) => `${m.provider ?? "?"}/${m.model ?? "?"} (${m.calls})`).join(", ")}</>}.
-              Add a price below if one applies.
             </p>
           )}
+          {by === "day" && data.rows.length > 0 ? <CostChart from={from} to={to} rows={data.rows} truncated={data.truncated} /> : null}
           {data.rows.length === 0 ? <p>No calls in this period.</p> : (
-            <table>
+            <FoldedWhen folded={chartShown}>
+            <table className="owner-stack-table" aria-label={`Usage by ${heading.toLowerCase()}`}>
               <thead><tr><th>{heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
               <tbody>
                 {data.rows.map((row) => {
-                  const name = row.label ?? row.key ?? `unattributed ${by === "model" ? "(no model)" : by}`;
+                  const name = by === "day" && row.key ? dayLabel(row.key) : row.label ?? row.key ?? `unattributed ${by === "model" ? "(no model)" : by}`;
                   return (
                     <tr key={row.key ?? "unattributed"}>
-                      <td>
+                      <td className="stack-title">
                         {row.key !== null && by === "trip" ? <button className="text-button" onClick={() => { setTrip({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
                           : row.key !== null && by === "user" ? <button className="text-button" onClick={() => { setUser({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
                           : name}
                       </td>
-                      <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
+                      <td className="num" data-label="Calls">{count(row.calls)}</td><td className="num" data-label="Tokens in">{count(row.inputTokens)}</td><td className="num" data-label="Tokens out">{count(row.outputTokens)}</td><td className="num" data-label="Cost"><span className="stack-value">{costCell(row)}</span></td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+            </FoldedWhen>
           )}
           {data.truncated && <p className="subtle">Only the first rows are shown; the totals above cover every group.</p>}
         </>
@@ -576,12 +628,12 @@ function CostPage() {
       <PriceForm />
       <Loading query={prices} label="prices" />
       {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: a call whose provider reported no cost is unknown.</p> : (
-        <table>
+        <table className="owner-stack-table" aria-label="Prices">
           <thead><tr><th>Model</th><th className="num">In</th><th className="num">Out</th><th>From</th></tr></thead>
           <tbody>
             {prices.data.prices.map((price) => (
               <tr key={`${price.provider}/${price.model}/${price.effectiveFrom}`}>
-                <td>{price.provider}/{price.model}</td><td className="num">{Number(price.inputUsdPerMillion)}</td><td className="num">{Number(price.outputUsdPerMillion)}</td><td>{stamp(price.effectiveFrom)}</td>
+                <td className="stack-title">{price.provider}/{price.model}</td><td className="num" data-label="In">{Number(price.inputUsdPerMillion)}</td><td className="num" data-label="Out">{Number(price.outputUsdPerMillion)}</td><td data-label="From">{stamp(price.effectiveFrom)}</td>
               </tr>
             ))}
           </tbody>
@@ -680,13 +732,13 @@ function KeysPage() {
       )}
       <Loading query={keys} label="keys" />
       {keys.data && (rows.length === 0 ? <p>No keys yet.</p> : (
-        <table>
+        <table className="owner-stack-table" aria-label="API keys">
           <thead><tr><th>Name</th><th>Scope</th><th>Starts with</th><th>Created</th><th>Last used</th><th /></tr></thead>
           <tbody>
             {rows.map((key) => (
               <tr key={key.id}>
-                <td>{key.name}</td><td>{key.scope}</td><td><code>{key.prefix}…</code></td><td>{stamp(key.createdAt)}</td><td>{stamp(key.lastUsedAt)}</td>
-                <td>{key.revokedAt ? "revoked" : <button className="text-button" onClick={() => revoke.mutate(key.id)}>Revoke</button>}</td>
+                <td className="stack-title">{key.name}</td><td data-label="Scope">{key.scope}</td><td data-label="Starts with"><code>{key.prefix}…</code></td><td data-label="Created">{stamp(key.createdAt)}</td><td data-label="Last used">{stamp(key.lastUsedAt)}</td>
+                <td className="stack-action">{key.revokedAt ? "revoked" : <button className="text-button" onClick={() => revoke.mutate(key.id)}>Revoke</button>}</td>
               </tr>
             ))}
           </tbody>

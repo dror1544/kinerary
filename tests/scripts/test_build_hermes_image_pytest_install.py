@@ -46,6 +46,7 @@ exit 0
 
 FAKE_PYTHON = r"""#!/bin/sh
 echo "python $*" >> "$FAKE_LOG"
+case "$1 $2" in "-m pytest") echo "pytest-env HERMES_WRITE_SAFE_ROOT=${HERMES_WRITE_SAFE_ROOT-<unset>}" >> "$FAKE_LOG" ;; esac
 case "$*" in
   "-m pip --version") [ -f "$FAKE_ROOT/pip-bootstrapped" ] || [ -n "$FAKE_PIP_PRESENT" ]; exit $? ;;
   "-m ensurepip"*) touch "$FAKE_ROOT/pip-bootstrapped"; exit 0 ;;
@@ -154,6 +155,14 @@ class PytestInstallInTheBuiltImage(unittest.TestCase):
         out = result.stdout + result.stderr
         self.assertIn("uv could not resolve pytest", out)
         self.assertIn("could not install pytest", out)
+
+    def test_the_fork_tests_run_without_the_image_write_guard(self) -> None:
+        # The image sets HERMES_WRITE_SAFE_ROOT=/opt/data. The fork's tests write under pytest's /tmp dirs, so with it set
+        # test_file_tools.py fails a correct write and every build gate is red (2026-12-26). The env given here stands in
+        # for the image's own ENV, which the container's shell inherits.
+        result = self.build(FAKE_PIP_PRESENT="1", HERMES_WRITE_SAFE_ROOT="/opt/data")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pytest-env HERMES_WRITE_SAFE_ROOT=<unset>", self.calls())
 
 
 if __name__ == "__main__":

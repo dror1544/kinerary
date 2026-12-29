@@ -15,7 +15,9 @@
  *                Decided in code BEFORE any query, so a hostile or mistaken key never reaches the database.
  *   `none`       no record of this sender, and (Telegram) no organizer record either. Fail safe: unknown is nobody.
  *   `found`      a record. `identity.username` is the roster username only when there IS a person to call by name; otherwise null,
- *                with `noPersonReason` saying why (undecided / ignored / left / removed / unprovenanced).
+ *                with `noPersonReason` saying why (undecided / ignored / left / removed / unprovenanced). The one exception is the owner's
+ *                own "me" link (WhatsApp, an account and `dashboard_code`, no traveller): a person with `username` null AND
+ *                `noPersonReason` null, whose role is the account's (PR 4; the old resolver answers it the same way).
  * A database error on the record read is NOT turned into `none`: it propagates, as it does in `resolveWhatsAppPerson`, because nobody
  * is resolved on a guess and a swallowed failure would read as "unknown sender". Only the switch read fails soft (to `disabled`).
  *
@@ -65,6 +67,8 @@ type Queryable = Pick<pg.Pool, "query">;
 /** The per-trip switch (shared/feature-switches.js). Read through `featureEnabled`, as every identity switch is: off for anything unreadable. */
 export const SINGLE_IDENTITY_SWITCH = "single_identity";
 
+/** The site's own shape for a roster username (`PARTICIPANT_NAME_PATTERN` in server/server.js, `PARTICIPANT_USERNAME` in the gateway). A web identity row must carry one. */
+export const SITE_USERNAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const IDENTITY_CHANNELS = ["telegram", "whatsapp", "web"] as const;
 export type IdentityChannel = (typeof IDENTITY_CHANNELS)[number];
 
@@ -289,6 +293,18 @@ export async function resolveIdentity(
   if (state === "left") return nobody("left");
 
   const username = row.participant_username;
+  if (username === null && kind === "whatsapp" && row.account_user_id !== null && row.verified_via === "dashboard_code") {
+    // THE OWNER'S OWN "ME" LINK (PR 4): a dashboard code redeemed in a private chat, linked to an ACCOUNT, with no roster traveller to name. The old
+    // resolver answers it as a person-less sender (username "", no name) whose role comes from the account's membership; so does this. Both an
+    // account AND `dashboard_code` are required: a username-less row with neither is still just undecided. An account with no active membership
+    // is removed, as for a named row. The row's stored name, if any, is NOT returned: nobody is guessed to be a roster person, and a sighting may
+    // have written the sender's own push name onto it.
+    if (row.membership_role === null) return nobody("removed");
+    return {
+      kind: "found",
+      identity: { ...base, username: null, displayName: null, role: membershipRole(row.membership_role), unlinked: false, noPersonReason: null },
+    };
+  }
   if (username === null) {
     // Undecided: only the cleaned channel name, and an organizer fact a Telegram sender has on its own.
     // Only a secondary organizer: with no person the old resolver answers a main organizer with nothing either (their role rides on a person).

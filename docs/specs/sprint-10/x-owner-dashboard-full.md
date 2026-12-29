@@ -189,3 +189,45 @@ D3 connecting Codex, D4 when a chain moves on, D5 who may write a key. New:
 
 Payments, invoices and plan purchase. Anything an organizer sees. Upgrading or rolling back the control plane from a
 browser. Sending anything to WhatsApp that the system starts. Replacing the fleet monitor.
+
+## 8. State after the slices (2026-12-27)
+
+| Slice | State | Pull request | Switched on by |
+|---|---|---|---|
+| F0 Models, first cut | Merged | #922 | `MODEL_CREDENTIAL_KEY_REF` for keys |
+| F1 Ledger completeness | Merged | #925 | `USAGE_LEDGER_ENABLED`, `HERMES_ONESHOT_USAGE` |
+| F2 Companion delivery | Merged | #926 | `KINERARY_COMPANION_MODEL_DELIVERY` |
+| F3 Scoped bindings, the account page | Merged | #928 | (reads follow the Models page) |
+| F4 Strategy profiles and limits | Merged | #934 | `STRATEGY_PROFILES_ENABLED` |
+| F5 Helpfulness scorecard | Merged | #950 | `ASSISTANT_EVENTS_ENABLED` on the relay |
+| F6 Provider status and budget alerts | Merged | #963 | `OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED` |
+| F7 Operations | Merged | #965 | `OWNER_OPERATIONS_ENABLED` |
+| F8 Admin consolidation and housekeeping | Merged | #967 | `OWNER_PASSWORD_RESET_ENABLED` |
+
+Every page and every new route ships switched off, and none is deployed by its merge. The runbook's owner dashboard section
+(`docs/control-plane-vm-deployment.md`) is the list of switches and what each page shows while off.
+
+**What takes effect at the next deploy whatever the switches say** (for the regression plan):
+
+- The relay counts each refused system send (one upsert into `system_send_refusals`) and, where `OWNER_LIVE_ENABLED=1`, writes the
+  document store's state onto its heartbeat row. Both are fire-and-forget; a failed write changes nothing the relay does (F7).
+- The Telegram sign-up approval now runs through `decideSignupRequest`, the function the owner page also calls. Its checks (sender,
+  signature, expiry) and its result are unchanged (F7).
+- The admin routes share their status maps with the owner routes; their answers are unchanged (F7).
+- The admin and operator key guards compare in constant time and answer a blocked address's wrong keys with 429; the API warns at
+  start when either key is shorter than 32 characters (F8).
+- Migrations: three tables and one partial index on the usage ledger (F6), three nullable columns on `relay_health` and one table
+  (F7). All compatible.
+- The compose files forward four more `OWNER_*` variables to the API; unset is off (F8).
+- The owner pages' layout and wording for anyone already using them: the phone menu, stacked tables, state words (F8).
+
+Still open after F8:
+
+- **AC-30, N8:** the shared admin key and the `/admin` page are hardened, not retired.
+- **N5:** the sampled conversation review (F5 built the scorecard only).
+- **`@latest` model families** (F8-5): not built; needs its own spec.
+- **Health facts nothing records:** the last verify result and the fleet monitor's last run (F7-7). Bookings and member changes in
+  the live view (F7-8). Per-person live activity (N7).
+- **Decisions built on the recommended default and still Dror's to confirm:** N1, N2, N3, N4, N6, N7, and D1 to D5 of the model
+  settings spec.
+- Each slice's own "left open" list, in its spec file.

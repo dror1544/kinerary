@@ -386,14 +386,17 @@ This is the part that decides whether the feature is private in fact.
      gate's overheard lines; none if the room is quiet). It is read, not taken: the room's overheard lines are untouched. Nothing of a private turn
      reaches the room's session, the room's block or another conversation's.
    - The trip's shared memory (`x-trip-memory.md`, `trip_log`) is not built, so there is no write to guard; whoever builds it must exclude private turns.
-   - **Release condition, partly closed (guard plugin 1.1.0, PR #940):** Hermes's `memory` and `session_search` are per profile, not per session.
+   - **Release condition, partly closed (guard plugin 1.3.1; `memory` and `session_search` came with 1.1.0, PR #940):** Hermes's `memory` and `session_search` are per profile, not per session.
      In a `conv-N` session the guard vetoes `memory` (no read action exists) and `session_search`; in every session a `transform_tool_result` hook
-     removes `conv-*` sessions from every `session_search` result (all four shapes, unplaceable sessions dropped, fail closed). The SOUL tells the
+     removes `conv-*` sessions from every `session_search` result (all four shapes, unplaceable sessions dropped, fail closed). Since 1.2.0 any Hermes
+     tool that is not on a short read-only list is refused in a `conv-N` session (writes are default-deny); since 1.3.0 an MCP tool runs there only if it is on an
+     explicit list, and a session the guard cannot place is refused as a private one would be; 1.3.1 raises the ancestor limit and tightens the
+     armed-line and scheduled-job checks. The SOUL tells the
      companion not to save or search from a private conversation. The file toolset is closed in code (Hermes patch 0005, `control-plane/deployment/hermes-patches/`, PR #941):
      `read_file`, `search_files` and `patch` no longer read the session database, `sessions/`, `logs/`, `pending/`, `backups/` or the media caches
      of the active profile, the root or sibling profiles; a search rooted at or above them is refused; the relay hand-off directory and
      `cache/scratch|generated` are readable by exact path only. **Still open until deployed:** the Hermes image rebuilt with 0005, each trip's
-     companion refreshed onto guard 1.1.0 and its gateway restarted, and the live AC-10 check. A profile with a shell toolset is not covered.
+     companion refreshed onto guard 1.3.1 and its gateway restarted, and the live AC-10 check. A profile with a shell toolset is not covered.
      `web_chat_private` may be switched on for a trip only after all of that.
    - Browser: the S4a line "the companion can't open files in a private conversation yet" is removed; `site/modern` rebuilt.
    - Boundary review (2026-12-25) fixes: the room-context block folds every control character (FS, GS, RS, NEL and the rest) and drops format

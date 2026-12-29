@@ -11,7 +11,7 @@ function tokenDigest(raw: string): string {
 
 export type IssueApprovalResult =
   | { ok: true; approvalId: string; token: string; expiresAt: Date }
-  | { ok: false; reason: "PLAN_NOT_FOUND" | "PLAN_NOT_PENDING" | "ALREADY_APPROVED" };
+  | { ok: false; reason: "PLAN_NOT_FOUND" | "PLAN_NOT_PENDING" | "ALREADY_APPROVED" | "TRIP_DELETION_REQUESTED" };
 
 export interface IssueApprovalOptions {
   /**
@@ -104,10 +104,15 @@ export async function issueApproval(
       "UPDATE control_plane.jobs SET state = 'queued', updated_at = now() WHERE plan_id = $1 AND state = 'waiting_for_user_action'",
       [planId],
     );
-    await client.query(
-      "UPDATE control_plane.trips SET lifecycle_state = 'provisioning_approved', updated_at = now() WHERE id = $1",
+    // A trip whose deletion was requested is never approved. Decided by this UPDATE, so under the `trips` lock, which stays the last one taken.
+    const advanced = await client.query(
+      "UPDATE control_plane.trips SET lifecycle_state = 'provisioning_approved', updated_at = now() WHERE id = $1 AND deletion_requested_at IS NULL",
       [plan.trip_id],
     );
+    if (!advanced.rowCount) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "TRIP_DELETION_REQUESTED" };
+    }
 
     if (options.operatorChatId) {
       // The organizer is the approver under the converged flow, but the two are
