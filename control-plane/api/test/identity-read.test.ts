@@ -17,11 +17,12 @@ import type pg from "pg";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { readIdentity, identityReadOn, SINGLE_IDENTITY_READ_SWITCH } from "../src/identity/read.js";
 import { resetShadowCaches } from "../src/identity/shadow.js";
-import { recordSighting, setIdentity } from "../src/identity/write.js";
+import { ignoreSender, recordSighting, setIdentity } from "../src/identity/write.js";
+import { removeMember } from "../src/member-removal.js";
 import { buildPeopleView, ChatMembershipChecker } from "../src/people.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
-import type { PhotoToSave, SaveOutcome, SitePhotoSettings, TripPhotoGateway, CaptionOutcome } from "../src/relay/trip-photo-gateway.js";
+import { HttpTripPhotoGateway, type PhotoToSave, type SaveOutcome, type SitePhotoSettings, type TripPhotoGateway, type CaptionOutcome } from "../src/relay/trip-photo-gateway.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import { freshDatabase, mkMember, mkTrip, mkUser } from "./support/whatsapp-fixture.js";
 
@@ -86,7 +87,9 @@ describe("single_identity_read (database)", { skip: SKIP }, () => {
       assert.equal(person.kind, "person");
       assert.equal((person as { username: string }).username, "noa");
       assert.ok(!JSON.stringify(person).includes(named), "no sender key in the answer");
-      for (const k of [wa(), undecided, ignored, left]) assert.deepEqual(await readIdentity(pool, tripId, "whatsapp", k), { kind: "nobody" });
+      assert.deepEqual(await readIdentity(pool, tripId, "whatsapp", wa()), { kind: "nobody", decided: false }, "no row: nobody, and nothing decided");
+      assert.deepEqual(await readIdentity(pool, tripId, "whatsapp", undecided), { kind: "nobody", decided: false }, "only seen: nobody, and nothing decided");
+      for (const k of [ignored, left]) assert.deepEqual(await readIdentity(pool, tripId, "whatsapp", k), { kind: "nobody", decided: true }, "a decision behind it");
       assert.deepEqual(await readIdentity(pool, tripId, "whatsapp", "not-a-key"), { kind: "error" });
       assert.deepEqual(await readIdentity(pool, tripId, "telegram", named), { kind: "error" }, "a key of the wrong channel's shape");
     });
@@ -144,6 +147,58 @@ describe("single_identity_read (database)", { skip: SKIP }, () => {
       await decide(tripId, "telegram", known, "gil");
       assert.deepEqual(await run(tripId, { sender: known }), { sender: null, senderUsername: "gil", senderRef: null, senderName: null, senderPhone: null });
       assert.deepEqual(await run(tripId, { sender: stranger }), { sender: stranger, senderUsername: null, senderRef: null, senderName: null, senderPhone: null });
+    });
+    test("read ON, Telegram (F3): a sender the record DECIDED is nobody (an ignore, a removal, an organizer's Release) is sent with NO id, so the site cannot map the id to the next holder of the name; no row and a sender only seen keep the id", async () => {
+      const { tripId, ownerId } = await world({ read: true });
+      const [removed, ignored, released, seen, none] = [tg(), tg(), tg(), tg(), tg()];
+      // A removed member's Telegram id: the record's row is the removal's (nameless, organizer-decided, ignored).
+      const a = await mkUser(pool, "A"); await mkMember(pool, tripId, a, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1, $2, $3, 'x', 'noa', $4, 'redeemed', now() + interval '1 day', $5, now())`, [`invite_${randomBytes(10).toString("hex")}`, tripId, ownerId, `sha256:${randomBytes(32).toString("hex")}`, a]);
+      await decide(tripId, "telegram", removed, "noa");
+      assert.equal((await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: a })).ok, true);
+      await ignoreSender(pool, tripId, "telegram", ignored, { decidedBy: "organizer", at: T0 });
+      await decide(tripId, "telegram", released, "gil");
+      await setIdentity(pool, tripId, "telegram", released, { username: null, decidedBy: "organizer", at: at(5) });
+      await recordSighting(pool, tripId, "telegram", seen, { at: T0 });
+      const none_ = { sender: null, senderUsername: null, senderRef: null, senderName: null, senderPhone: null };
+      for (const id of [removed, ignored, released]) assert.deepEqual(await run(tripId, { sender: id }), none_, "a decided nobody: no id leaves");
+      assert.deepEqual(await run(tripId, { sender: seen }), { ...none_, sender: seen }, "only seen: as before");
+      assert.deepEqual(await run(tripId, { sender: none }), { ...none_, sender: none }, "no row: as before");
+    });
+    test("read ON, Telegram (F3): the request the real gateway sends for a removed member's id carries no id and no username", async () => {
+      const { tripId, ownerId } = await world({ read: true });
+      const id = tg();
+      const a = await mkUser(pool, "A"); await mkMember(pool, tripId, a, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1, $2, $3, 'x', 'noa', $4, 'redeemed', now() + interval '1 day', $5, now())`, [`invite_${randomBytes(10).toString("hex")}`, tripId, ownerId, `sha256:${randomBytes(32).toString("hex")}`, a]);
+      await decide(tripId, "telegram", id, "noa");
+      await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: a });
+      const bodies: Array<Record<string, unknown>> = [];
+      const site = createServer(async (req, res) => {
+        let raw = ""; for await (const chunk of req) raw += chunk;
+        if (req.method === "POST") bodies.push(JSON.parse(raw));
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true, duplicate: false, photo: { id: "p1", phase: "x", username: "_guest", guest: true } }));
+      });
+      await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+      try {
+        const gateway = new HttpTripPhotoGateway({ runtimeOrigin: `http://127.0.0.1:${(site.address() as { port: number }).port}`, exchangeKey: "k" });
+        const moments = new TripMoments({
+          db: pool, gateway, groupContext: new GroupContext(), resolvePerson: async () => null, resolveWhatsAppPerson: async () => null,
+          fetchAttachment: async () => ({ bytes: Buffer.from("x"), mime: "image/jpeg" }), pushInbound: () => true, log: () => undefined, autoRunSaver: false,
+        });
+        moments.saver.enqueue({ tripId, profile: "p", group: true, chatId: "chat", messageId: "m1", fileId: "f", mime: "image/jpeg", sentAtMs: Date.now(), mode: "auto", sender: id });
+        await moments.saver.runDue();
+      } finally {
+        await new Promise((resolve) => site.close(resolve));
+      }
+      assert.equal(bodies.length, 1);
+      assert.equal(bodies[0]!.sender ?? null, null, "no Telegram id on the wire");
+      assert.equal(bodies[0]!.senderUsername ?? null, null);
+      assert.ok(!JSON.stringify(bodies[0]).includes(id));
     });
     test("DARK: with the read switch off, or on without single_identity, the answer is the old one over a table that says something else (WhatsApp: the old resolver; Telegram: the raw id)", async () => {
       for (const o of [{ read: false }, { identity: false, read: true }, { identity: false, read: false }] as const) {
@@ -217,6 +272,17 @@ describe("single_identity_read (database)", { skip: SKIP }, () => {
       assert.deepEqual(by.noa, { at: at(90).toISOString(), via: "site" });
       assert.deepEqual(by.gil, { at: null, via: null }, "an ignored sender is nobody");
       assert.ok(ownerId);
+    });
+    test("ON, with single_identity_telegram_seen OFF: a Telegram claim's time is not shown as the person being seen on Telegram; WhatsApp and the site still are", async () => {
+      const { tripId } = await world({ read: true, telegramSeen: false });
+      roster = [person("noa"), person("gil", { lastLoginAt: at(15).toISOString() })];
+      const [t1, w1, t2] = [tg(), wa(), tg()];
+      await decide(tripId, "telegram", t1, "noa", at(60));
+      await decide(tripId, "whatsapp", w1, "noa", at(0)); await recordSighting(pool, tripId, "whatsapp", w1, { at: at(11) });
+      await decide(tripId, "telegram", t2, "gil", at(70));
+      const by = Object.fromEntries((await view(tripId)).people.map((p) => [p.username, p.lastSeen]));
+      assert.deepEqual(by.noa, { at: at(11).toISOString(), via: "whatsapp" }, "not the Telegram claim made at +60 minutes");
+      assert.deepEqual(by.gil, { at: at(15).toISOString(), via: "site" });
     });
     test("DARK: with the read switch off, or on without single_identity, the People response is byte-identical to the one over an EMPTY identity table, and carries no lastSeen", async () => {
       for (const o of [{ read: false }, { identity: false, read: true }, { identity: false, read: false }] as const) {

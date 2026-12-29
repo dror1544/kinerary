@@ -146,12 +146,16 @@ export async function removeMember(
           UNION SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2`,
         [input.tripId, input.targetUserId],
       );
-      await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
+      const ended = await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
+      // A count, never an id: how many rows this removal ended (so a removal that ended none, or a failure below, is visible beside it).
+      if (ended > 0) process.stderr.write(`${structuredLog("info", "identity.removal_cleared", { ended })}\n`);
       await client.query("RELEASE SAVEPOINT identity_rows");
     } catch (error) {
       await client.query("ROLLBACK TO SAVEPOINT identity_rows");
       const code = (error as { code?: unknown } | null)?.code;
-      if (code !== "42P01") process.stderr.write(`${structuredLog("warn", "identity.removal_clear_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN" })}\n`);
+      if (code !== "42P01") {
+        process.stderr.write(`${structuredLog("warn", "identity.removal_clear_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN", effect: "the removed member's identity rows were not ended here; the resolver and the mirror still answer nobody for a row that records the removed account, a row that names only a traveller is left as it was" })}\n`);
+      }
     }
     // The removed usernames are REMEMBERED, in a savepoint of their own (separate from the clear above): a member who had only a trip password leaves no
     // revoked invite behind, and the credential deleted below was the only thing tying the username to this account, so nothing else would tell the

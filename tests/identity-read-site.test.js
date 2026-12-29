@@ -151,7 +151,17 @@ describe('the photo route reads the control plane\'s mirror only with BOTH switc
     });
   });
 
-  test('read on: an UNDECIDED mirror row, a sender the mirror does not hold, and a decision made on the site AFTER the last push are the site\'s own list\'s answer', async () => {
+  test('read on: a mirror row that names a traveller with NO decider is nobody (never credited); a nameless decided row, which is what the control plane writes for a removed member\'s number the site alone knew, is the GUEST\'s whatever the site\'s list says', async () => {
+    await withServer(READ, async ({ send, writeDb }) => {
+      siteMaps(writeDb, 'bob');
+      mirrorSays(writeDb, { username: 'bob', state: 'seen', decidedBy: null });
+      assert.deepEqual(photoOf(await viaRef(send, 'd1')), { status: 200, username: '_guest', guest: true }, 'no decider: the resolver answers nobody for it, so the mirror does not credit it');
+      writeDb("UPDATE identity_mirror SET username = NULL, state = 'ignored', decided_by = 'organizer' WHERE sender_key = ?", REF);
+      assert.deepEqual(photoOf(await viaRef(send, 'd2')), { status: 200, username: '_guest', guest: true }, 'the removal\'s row: nobody, though the site still maps the number to bob');
+    });
+  });
+
+  test('read on: an UNDECIDED mirror row, a sender the mirror does not hold, and a decision made on the site AFTER the last push are the site\'s own list\'s answer (the control plane writes a decided row for every number whose name it refuses, so this is never a removed member\'s)', async () => {
     await withServer(READ, async ({ send, writeDb }) => {
       siteMaps(writeDb, 'bob');
       assert.equal(photoOf(await viaRef(send, 'n1')).username, 'bob', 'the mirror holds nothing for the sender');

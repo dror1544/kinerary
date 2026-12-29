@@ -325,12 +325,14 @@ export async function setIdentity(
 }
 
 /**
- * "Not a member": the sender becomes `ignored`, keeps no name and no traveller, and records who decided it (so only an organizer or the site lifts
+ * "Not a member": the sender becomes `ignored`, keeps no name, no traveller and no account (the account an ignored row keeps is a REMOVAL's: `clearForRemoval`), and records who decided it (so only an organizer or the site lifts
  * it, `setIdentity` with no username). A sender with no row gets an `ignored` row with no name. An ignore already in
  * place is kept, except that an ORGANIZER's takes over the origin of a site's (the old path's `ignored_by`).
  */
 export async function ignoreSender(
-  db: Pool, tripId: string, channel: string, senderKey: string, input: { decidedBy: DecidedBy; at: Date }, options: WriteOptions = {},
+  db: Pool, tripId: string, channel: string, senderKey: string,
+  /** `removedAccount`: ONLY for the removal's own row made after the fact (`backfill.ts`: a number the site alone knew): the removed account, kept so the same person coming back lifts it. */
+  input: { decidedBy: DecidedBy; at: Date; removedAccount?: string | null }, options: WriteOptions = {},
 ): Promise<WriteOutcome> {
   const bad = shapeError(tripId, channel, senderKey);
   if (bad) return { kind: "rejected", reason: bad };
@@ -341,20 +343,29 @@ export async function ignoreSender(
     if (!row) {
       // A sender nobody has seen yet, hidden first: the hide is a decision and is kept; a later sighting finds it and stores no name.
       await client.query(
-        `INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, decided_by, decided_at, first_seen_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, 'ignored', $5, $6, $6, $6)`,
-        [identityRowId(), tripId, channel, senderKey, input.decidedBy, input.at],
+        `INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, decided_by, decided_at, first_seen_at, last_seen_at, account_user_id)
+         VALUES ($1, $2, $3, $4, 'ignored', $5, $6, $6, $6, $7)`,
+        [identityRowId(), tripId, channel, senderKey, input.decidedBy, input.at, typeof input.removedAccount === "string" && input.removedAccount.length > 0 ? input.removedAccount : null],
       );
       return { kind: "written", created: true };
     }
-    if (row.state === "ignored" && !(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "unchanged" };
+    if (row.state === "ignored") {
+      // THE REMOVAL'S ROW IS THE ONLY IGNORED ROW THAT KEEPS AN ACCOUNT (`clearForRemoval`; this function drops it, below), and that account is what lets the
+      // same person coming back lift it (`setIdentity`). An organizer's (or the site's) explicit "Not a member" over it is a different decision, and
+      // an ignore is lifted only by an organizer: it takes the account off, so the row is a plain ignore from now on.
+      if (row.account_user_id !== null) {
+        await client.query("UPDATE control_plane.trip_identities SET account_user_id = NULL WHERE id = $1", [row.id]);
+        if (!(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "written", created: false };
+      } else if (!(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "unchanged" };
+    }
     if (row.state !== "ignored" && row.decided_by !== null && !decisionSupersedes({ decidedBy: input.decidedBy, decidedAt: input.at }, { decidedBy: row.decided_by, decidedAt: row.decided_at })) {
       return { kind: "superseded", reason: "rank" };
     }
+    // The account goes with the ignore (see above): an ignored row that names an account is, by construction, a removal's.
     await client.query(
       `UPDATE control_plane.trip_identities SET state = 'ignored', participant_username = NULL, verified_via = NULL, display_name = NULL,
-              decided_by = $2, decided_at = $3 WHERE id = $1`,
-      [row.id, input.decidedBy, input.at],
+              decided_by = $2, decided_at = $3, account_user_id = $4 WHERE id = $1`,
+      [row.id, input.decidedBy, input.at, typeof input.removedAccount === "string" && input.removedAccount.length > 0 ? input.removedAccount : null],
     );
     return { kind: "written", created: false };
   });

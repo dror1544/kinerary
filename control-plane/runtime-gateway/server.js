@@ -991,7 +991,7 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
 // server-to-server routes on the exchange key, shaped like the Telegram ones above and the participants read: the trip is reached with the
 // key the ROUTE says it holds, a redirect is never followed, the request is rebuilt HERE from the path's trip id and a closed set of
 // validated fields, and the ANSWER is built here from a closed set too. Never a phone number: the list's row is nine fields (the previous
-// release's eight and `assignedAt`, an ISO instant or null: when an organizer last decided the sender), `phone` is not one of them, and a row
+// release's eight and `assignedAt`, an ISO instant or null: when the sender's record on the site was last decided, by an organizer there or by the control plane's own PUT), `phone` is not one of them, and a row
 // that carries any other shape makes the whole answer a 502. A site from before `assignedAt` sends eight: the ninth is then null.
 //   GET    /internal/t/<trip>/whatsapp-senders        200 { senders: [ { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored, assignedAt } ] } | 404 | 409
 //   PUT    /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, unchanged?, recredited } | 404 | 409 { error }

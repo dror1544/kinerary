@@ -33,7 +33,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 describe("siteNameStands (pure)", () => {
   const T = Date.parse("2026-12-10T10:00:00.000Z");
-  const facts = (holder?: string): RemovalFacts => ({ removedAt: new Map([["noa", new Date(T)]]), holders: new Map(holder ? [["noa", holder]] : []) });
+  const facts = (holder?: string, removedBy: string[] = []): RemovalFacts => ({ removedAt: new Map([["noa", new Date(T)]]), removedBy: new Map(removedBy.length ? [["noa", new Set(removedBy)]] : []), holders: new Map(holder ? [["noa", holder]] : []) });
   test("no removal record: it stands; a removal: only a strictly later site decision, or the very account holding the name again", () => {
     assert.equal(siteNameStands("gil", null, facts()), true, "no record for the name");
     assert.equal(siteNameStands("noa", iso(T + 1), facts()), true, "later");
@@ -44,6 +44,8 @@ describe("siteNameStands (pure)", () => {
     assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a"), "user_a"), true, "the removed account holds the name again");
     assert.equal(siteNameStands("noa", iso(T - 1), facts("user_b"), "user_a"), false, "somebody else holds it");
     assert.equal(siteNameStands("noa", iso(T - 1), facts(), "user_a"), false, "nobody holds it");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"])), true, "no row of its own, but a trace names the removed account and that account holds the name again");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_b", ["user_a"])), false, "a trace names another account");
   });
   test("siteAssignmentCandidates: a later site decision beats an organizer's Release; an older, an equal and a timeless one do not", () => {
     const k = wa();

@@ -11,7 +11,9 @@
  *   `error`    the switch is on but the record could not be read (a database error, a malformed key). The consumer runs its OLD path: a failed read is
  *              never turned into "nobody" (which would file a known person's photo as a guest) and never into a person.
  *   `nobody`   the record answers and there is no person to name: no row, undecided, ignored, left, removed, or a row that carries no provenance. The
- *              consumer treats the sender as unknown, whatever the old tables still say (that is what the switch is for).
+ *              consumer treats the sender as unknown, whatever the old tables still say (that is what the switch is for). `decided` says whether a
+ *              DECISION is behind it (an ignore, a Release, a removal): a consumer whose older answer is an id the SITE maps by itself (a Telegram id) must
+ *              not send that id for a decided "nobody"; for no row at all, or a sender only seen, it sends the id as before.
  *   `person`   a roster username, a role and the times. The consumer files the sender under that name.
  *
  * FAIL SAFE: nothing is promoted by omission. `person` needs a username that `resolveIdentity` itself found and ranked (named, decided by a known
@@ -33,7 +35,8 @@ export const SINGLE_IDENTITY_READ_SWITCH = "single_identity_read";
 export type IdentityRead =
   | { kind: "off" }
   | { kind: "error" }
-  | { kind: "nobody" }
+  /** `decided`: the record holds a DECISION that says nobody (an ignore, a Release, a removal, an unprovenanced name), not merely no row or a sender only seen. */
+  | { kind: "nobody"; decided: boolean }
   | { kind: "person"; username: string; displayName: string | null; role: IdentityRole | null; lastSeenAt: string | null; lastPhotoAt: string | null };
 
 /** Both switches, as the literal `true` and nothing else; anything unreadable is off. Never throws. */
@@ -68,9 +71,11 @@ export async function readIdentity(
     const result = await resolveIdentity(db, tripId, channel, senderKey, options.log ? { log: options.log } : {});
     // `disabled` here means single_identity went off between the two reads; `rejected` is a malformed call. Neither is an answer about the sender.
     if (result.kind === "disabled" || result.kind === "rejected") return { kind: result.kind === "disabled" ? "off" : "error" };
-    if (result.kind === "none") return { kind: "nobody" };
+    if (result.kind === "none") return { kind: "nobody", decided: false };
     const identity = result.identity;
-    if (identity.username === null) return { kind: "nobody" };
+    // A row that was only SEEN (no decision, not ignored) is nobody but decides nothing; one an organizer ignored or released, a removal, or a row whose
+    // account no longer holds a membership does decide: the consumer must not look the sender up in an older table that still names somebody.
+    if (identity.username === null) return { kind: "nobody", decided: identity.decidedBy !== null || identity.state === "ignored" || identity.noPersonReason === "removed" };
     return {
       kind: "person", username: identity.username, displayName: identity.displayName, role: identity.role,
       lastSeenAt: identity.lastSeenAt, lastPhotoAt: identity.lastPhotoAt,

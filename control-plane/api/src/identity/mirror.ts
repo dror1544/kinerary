@@ -7,7 +7,7 @@
  * one transaction, so a replay changes nothing).
  *
  * WHEN. (1) After an identity write has committed: `shadow.ts` calls `scheduleIdentityMirrorPush` when a background write changed a row, and
- * `removeMember` calls it after its commit (a removal DELETES rows without going through a writer, so only a push, or the sweep, clears the copy).
+ * `removeMember` calls it after its commit (a removal ends rows without going through a writer, so only a push, or the sweep, changes the copy).
  * It is DEBOUNCED per trip (a burst of writes is one push), spaced (one push per trip per `MIRROR_MIN_GAP_MS`), bounded (at most
  * `MIRROR_MAX_CONCURRENT` pushes at once and `MIRROR_MAX_PENDING` trips waiting; a trip dropped here is repaired by the sweep) and run OUTSIDE the
  * trip's identity lock, after the writer's own COMMIT. (2) The 5-minute presence sweep (`presence-sweep.ts`) pushes every trip whose switch is on:
@@ -21,6 +21,10 @@
  *
  * THE BOUND. The site accepts at most `MIRROR_MAX_ROWS` rows and REPLACES its copy: sending the first 500 of 600 would delete the other 100 from
  * the site. A trip with more rows than the bound is therefore NOT pushed (`too_many`, one fixed log line) rather than truncated.
+ *
+ * WHAT A ROW SAYS: the resolver's answer, not the raw column (PR 6a, review F6). A row that names a traveller is pushed WITH the name only where
+ * `resolveIdentity` would answer it: a row whose account holds no active membership any more, or that names a traveller with no provenance, is pushed
+ * nameless (still decided, so the site's photo route has a decision to answer from and does not fall back to its own list).
  *
  * PRIVACY. The rows carry the sender key (the site stores it; it is never in a response), the roster username and times. No phone number, no
  * name, no message text. Nothing here logs a value.
@@ -146,8 +150,17 @@ export async function readMirrorRows(db: Queryable, tripId: string): Promise<Mir
     channel: string; sender_key: string; participant_username: string | null; state: string;
     first_seen_at: Date; last_seen_at: Date; last_photo_at: Date | null; decided_by: string | null;
   }>(
-    `SELECT channel, sender_key, participant_username, state, first_seen_at, last_seen_at, last_photo_at, decided_by
-       FROM control_plane.trip_identities WHERE trip_id = $1 ORDER BY channel, sender_key LIMIT $2`,
+    // The name is pushed only where the RESOLVER would answer it (resolve.ts): a row whose account holds no active membership any more answers nobody ("removed"),
+    // and a row that names a traveller with no provenance answers nobody too. Such a row is still pushed, nameless, so the site's photo route has a decision
+    // to answer from and does not fall back to its own list.
+    `SELECT i.channel, i.sender_key,
+            CASE WHEN i.participant_username IS NOT NULL
+                  AND (i.verified_via IS NULL OR i.decided_by IS NULL
+                       OR (i.account_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM control_plane.trip_memberships m
+                                                                          WHERE m.trip_id = i.trip_id AND m.user_id = i.account_user_id AND m.status = 'active')))
+                 THEN NULL ELSE i.participant_username END AS participant_username,
+            i.state, i.first_seen_at, i.last_seen_at, i.last_photo_at, i.decided_by
+       FROM control_plane.trip_identities i WHERE i.trip_id = $1 ORDER BY i.channel, i.sender_key LIMIT $2`,
     [tripId, MIRROR_MAX_ROWS + 1],
   );
   const rows: MirrorRow[] = [];

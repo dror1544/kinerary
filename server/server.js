@@ -2503,8 +2503,9 @@ app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal,
 // organizer's bearer. They are the SAME decisions as the organizer's Photo senders page, made by one function (`assignSenderToMember`),
 // keyed by the exchange key instead of an organizer session:
 //   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of nine fields, NEVER the phone number (AC-5). The ninth,
-//                                      `assignedAt`, is when an organizer last decided this sender here (an assignment, a Release, "not a member"),
-//                                      an ISO instant or null: it lets the control plane tell a decision made AFTER its own record from an older one
+//                                      `assignedAt`, is when this sender's record here was last DECIDED (an organizer's assignment, Release or "not a member" on the
+//                                      Photo senders page, or the control plane's own PUT above: both stamp it), an ISO instant or null: it lets the
+//                                      control plane tell a decision made AFTER its own record from an older one
 //   PUT    .../whatsapp-senders/:ref   { tripId, username }  this sender IS this member: only where the member has no number and the
 //                                      sender no other member; re-credits earlier guest photos; creates the sender if the site never saw it
 //   DELETE .../whatsapp-senders/:ref   { tripId, username }  clear ONLY while the sender still names that member (Release, and the undo of a
@@ -2836,7 +2837,8 @@ function mirroredSenderDecision(senderRef, siteRecord) {
   const pushed = Date.parse(row.updated_at);
   const here = siteRecord && siteRecord.assigned_at ? Date.parse(isoOrNull(siteRecord.assigned_at) || '') : NaN;
   if (!Number.isFinite(pushed) || (Number.isFinite(here) && here > pushed)) return null;
-  return { username: row.state === 'seen' && typeof row.username === 'string' ? row.username : null };
+  // A name is credited only from a row that says how and by whom it was decided (the control plane's resolver answers nobody for one that does not).
+  return { username: row.state === 'seen' && decided && typeof row.username === 'string' ? row.username : null };
 }
 
 app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {

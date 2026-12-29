@@ -272,7 +272,10 @@ export class TripMoments implements MomentsPort {
           : ({ kind: "off" } as IdentityRead);
         if (read.kind === "person") return { sender: null, senderUsername: read.username };
         const unknown = read.kind === "nobody";
-        if (job.platform !== "whatsapp") return { sender: job.sender };
+        // A Telegram id is mapped to a name by the SITE (its login id, or the id a person claimed from the group), and a removed member's id stays mapped there
+        // while the username goes to the next holder of the name. A sender the record holds a DECISION of "nobody" for (an ignore, a Release, a removal) is
+        // therefore sent with no id at all: the photo is the guest's, as the record says. A sender with no row, or one only seen, is sent as before.
+        if (job.platform !== "whatsapp") return read.kind === "nobody" && read.decided ? { sender: null, senderUsername: null } : { sender: job.sender };
         // A WhatsApp sender is attributed by the participant their person link names, looked up as the photo is saved so a link
         // made or removed meanwhile is honoured. No link, or no resolver: the site files it as a guest, as for an unknown Telegram id.
         const person = job.sender && !unknown ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;

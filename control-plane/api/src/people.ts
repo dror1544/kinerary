@@ -25,6 +25,7 @@ import type pg from "pg";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
 import { featureEnabled } from "./feature-switches.js";
 import { identityReadOn } from "./identity/read.js";
+import { SINGLE_IDENTITY_TELEGRAM_SEEN_SWITCH } from "./identity/write.js";
 import { IDENTITY_LINK_SWITCH } from "./relay/whatsapp/presence.js";
 import { structuredLog } from "./redaction.js";
 
@@ -313,6 +314,9 @@ export async function buildPeopleView(
   let identitySigns: Map<string, Array<{ via: LastSeenVia; at: number }>> | null = null;
   if (await identityReadOn(db, tripId, deps.emailAuthLog)) {
     try {
+      // A Telegram row's times are SIGHTINGS only while `single_identity_telegram_seen` records them; without it the row's time is when the link was made
+      // (a claim is not a message), and the tile must not present that as the person being seen on Telegram.
+      const telegramSeen = await featureEnabled(db, tripId, SINGLE_IDENTITY_TELEGRAM_SEEN_SWITCH, deps.emailAuthLog);
       const rows = await db.query<{ participant_username: string; channel: string; last_seen_at: Date; last_photo_at: Date | null }>(
         `SELECT i.participant_username, i.channel, i.last_seen_at, i.last_photo_at
            FROM control_plane.trip_identities i
@@ -325,7 +329,7 @@ export async function buildPeopleView(
       identitySigns = new Map();
       for (const row of rows.rows) {
         const via: LastSeenVia | null = row.channel === "telegram" || row.channel === "whatsapp" || row.channel === "web" ? row.channel : null;
-        if (via === null) continue;
+        if (via === null || (via === "telegram" && !telegramSeen)) continue;
         const list = identitySigns.get(row.participant_username) ?? [];
         const seen = row.last_seen_at instanceof Date ? row.last_seen_at.getTime() : NaN;
         const photo = row.last_photo_at instanceof Date ? row.last_photo_at.getTime() : NaN;
