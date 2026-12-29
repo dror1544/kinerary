@@ -30,6 +30,7 @@
  *     (worker/control_plane_worker/companion_usage.py) from each profile's session counters, service `companion`; that job has its own
  *     switch and boot line, in the worker.
  */
+import { RUNNER_KINDS } from "./model-task-settings.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -410,7 +411,8 @@ export function httpUsageLedger(post: (body: Record<string, unknown>) => Promise
 /**
  * What a sidecar's report may carry, re-checked on the server (the sidecar is a process outside this one): a closed service list, the
  * ledger's own shapes, counts. A value of the wrong shape is dropped to NULL by `recordUsageEvent`, and a service outside the list is
- * refused. The trip and the user are NOT taken from the report: the route fills them from the session the sidecar authenticated with.
+ * refused. The provider is one of the runners (`RUNNER_KINDS`), or nothing: the caller holds an organizer's session, so a free word here would
+ * be that person's text on the owner's pages. The trip and the user are NOT taken from the report: the route fills them from the session the sidecar authenticated with.
  */
 export const REPORTABLE_SERVICES = ["interview", "enrichment"] as const;
 const OUTCOMES: readonly UsageOutcome[] = ["ok", "failed", "rate_limited", "timed_out", "upstream_error", "unauthorized", "bad_output"];
@@ -436,7 +438,7 @@ export function parseReportedUsage(raw: unknown): { ok: true; event: UsageEvent 
     ok: true,
     event: {
       service: r.service, outcome: r.outcome as UsageOutcome,
-      provider: matching(PROVIDER, r.provider), model: matching(MODEL, r.model),
+      provider: (RUNNER_KINDS as readonly unknown[]).includes(r.provider) ? (r.provider as string) : null, model: matching(MODEL, r.model),
       inputTokens, outputTokens, totalTokens, latencyMs: latencyMs === null ? null : Math.min(latencyMs, REPORTED_MAX_LATENCY_MS), usedFallback: r.usedFallback === true,
     },
   };
