@@ -31,7 +31,7 @@ import { describeFeatureSwitches, listFeatureSwitches, setFeatureSwitch, type Se
 import type { OwnerAuditAction } from "./owner-auth.js";
 import type { Guard, Who } from "./owner-models.js";
 import { structuredLog } from "./redaction.js";
-import { decideSignupRequest } from "./signup.js";
+import { decideSignupRequest, type DecideSignupResult, type StaleSignupResult } from "./signup.js";
 import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 
 // ── The switch ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -131,9 +131,14 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     return reply.code(500).send({ error: "unavailable" });
   };
   const tripParam = (request: FastifyRequest): string => String((request.params as { id?: unknown } | undefined)?.id ?? "");
-  // The audit trail cannot be edited, so an id is written only when it named something real: a caller-chosen string that matched no
-  // trip is recorded as `not_found`, never as itself (boundary review 2026-12-26).
-  const auditTarget = (id: string, outcome?: string): string => (outcome === "TRIP_NOT_FOUND" ? "not_found" : TRIP_ID_SHAPE.test(id) ? id : "invalid_id");
+  // The audit trail cannot be edited, so an id is written only when it is known to name a trip: a string the caller chose is recorded as
+  // `not_found`, never as itself, whatever the refusal was (some are decided before the trip is looked up). When the question itself
+  // cannot be asked, the id is `unverified` (boundary reviews 2026-12-26 and 2026-12-29).
+  const auditTarget = async (id: string, ok = false): Promise<string> => {
+    if (ok) return id;
+    if (!TRIP_ID_SHAPE.test(id)) return "invalid_id";
+    try { return (await db.query("SELECT 1 FROM control_plane.trips WHERE id = $1", [id])).rowCount ? id : "not_found"; } catch { return "unverified"; }
+  };
 
   // ── Reads ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -249,7 +254,8 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
         release: { currentReleaseId: t.current_release_id, previousReleaseId: t.previous_release_id, lastRollout: rolloutOf(t) },
         companion,
         can: {
-          retry: deps.planner !== undefined && !t.slug.startsWith(RETIRED_SLUG_PREFIX) && RETRY_ADVICE_STATES.includes(t.lifecycle_state),
+          // A suspended trip is resumed first: building a site for it would only produce one nobody may use.
+          retry: deps.planner !== undefined && !suspended && !t.slug.startsWith(RETIRED_SLUG_PREFIX) && RETRY_ADVICE_STATES.includes(t.lifecycle_state),
           suspend: !suspended,
           resume: suspended,
         },
@@ -267,32 +273,20 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     if (!bodyHasOnly(request.body, new Set(["decision"]))) return reply.code(400).send({ error: "INVALID_REQUEST" });
     const decision = (request.body as { decision?: unknown } | null | undefined)?.decision;
     if (decision !== "approve" && decision !== "reject") return reply.code(400).send({ error: "INVALID_DECISION" });
-    let target = SIGNUP_ID_SHAPE.test(requestId) ? requestId : "invalid_id";
-    let result: Awaited<ReturnType<typeof decideSignupRequest>>;
+    const known = SIGNUP_ID_SHAPE.test(requestId);
+    let result: DecideSignupResult | StaleSignupResult;
     try {
-      // The page approves only what the Telegram buttons could still approve: a request whose time has run out, or whose person's
-      // account is deleted or suspended, may be rejected (which clears it) and never approved. Approving one would hand a trip to
-      // someone who has since asked again, or who is gone (boundary review 2026-12-26).
-      if (decision === "approve" && SIGNUP_ID_SHAPE.test(requestId)) {
-        const stale = await db.query<{ expired: boolean; gone: boolean }>(
-          `SELECT (r.action_expires_at IS NOT NULL AND r.action_expires_at < now()) AS expired, (u.status IN ('deleted', 'suspended')) AS gone
-             FROM control_plane.signup_approval_requests r JOIN control_plane.users u ON u.id = r.user_id
-            WHERE r.id = $1 AND r.state = 'pending'`, [requestId]);
-        const row = stale.rows[0];
-        if (row && (row.expired || row.gone)) {
-          const code = row.gone ? "ACCOUNT_NOT_ACTIVE" : "REQUEST_EXPIRED";
-          await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome: code.toLowerCase() });
-          return reply.code(409).send({ error: code });
-        }
-      }
-      result = SIGNUP_ID_SHAPE.test(requestId) ? await decideSignupRequest(db, requestId, decision) : { outcome: "error", reason: "REQUEST_NOT_FOUND" };
+      // The page approves only a request that is still current, for a person whose account is active: a stale one may be rejected (which
+      // clears it) and never approved. Approving one would hand a trip to someone who has since asked again, or who is gone.
+      result = known ? await decideSignupRequest(db, requestId, decision, { refuseStale: true }) : { outcome: "error", reason: "REQUEST_NOT_FOUND" };
     } catch (error) {
-      await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome: "unavailable" });
+      await audit("owner.ops.signup_decide", who.owner.id, known ? "unverified" : "invalid_id", { ...via(who), decision, outcome: "unavailable" });
       return unavailable(reply, error);
     }
-    const outcome = result.outcome === "error" ? "request_not_found" : result.outcome;
-    if (result.outcome === "error") target = "not_found";
+    const target = result.outcome === "error" ? "not_found" : requestId;
+    const outcome = result.outcome === "error" ? "request_not_found" : result.outcome === "refused" ? result.reason.toLowerCase() : result.outcome;
     await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome });
+    if (result.outcome === "refused") return reply.code(409).send({ error: result.reason });
     if (result.outcome === "error") return reply.code(404).send({ error: "REQUEST_NOT_FOUND" });
     if (result.outcome === "already_decided") return reply.code(409).send({ error: "ALREADY_DECIDED" });
     if (result.outcome === "approved") return { id: requestId, state: "approved", tripId: result.tripId };
@@ -307,11 +301,11 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await retryTripViaAdmin(db, tripId, deps.planner.approvalTtlSeconds, deps.planner.operatorChatId);
-      await audit("owner.ops.retry", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.retry", who.owner.id, await auditTarget(tripId, result.ok), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(retryRefusalStatus(result.reason)).send({ error: result.reason });
       return reply.code(201).send(retrySuccessBody(result));
     } catch (error) {
-      await audit("owner.ops.retry", who.owner.id, auditTarget(tripId), { ...via(who), outcome: "unavailable" });
+      await audit("owner.ops.retry", who.owner.id, await auditTarget(tripId), { ...via(who), outcome: "unavailable" });
       return unavailable(reply, error);
     }
   });
@@ -326,11 +320,11 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await suspendTrip(db, tripId, validated.reason);
-      await audit("owner.ops.suspend", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.suspend", who.owner.id, await auditTarget(tripId, result.ok), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(suspendRefusalStatus(result.reason)).send({ error: result.reason });
       return { tripId: result.tripId, suspendedAt: result.suspendedAt };
     } catch (error) {
-      await audit("owner.ops.suspend", who.owner.id, auditTarget(tripId), { ...via(who), outcome: "unavailable" });
+      await audit("owner.ops.suspend", who.owner.id, await auditTarget(tripId), { ...via(who), outcome: "unavailable" });
       return unavailable(reply, error);
     }
   });
@@ -342,11 +336,11 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await resumeTrip(db, tripId);
-      await audit("owner.ops.resume", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.resume", who.owner.id, await auditTarget(tripId, result.ok), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(resumeRefusalStatus(result.reason)).send({ error: result.reason });
       return { tripId: result.tripId, reapprovalNeeded: result.reapprovalNeeded };
     } catch (error) {
-      await audit("owner.ops.resume", who.owner.id, auditTarget(tripId), { ...via(who), outcome: "unavailable" });
+      await audit("owner.ops.resume", who.owner.id, await auditTarget(tripId), { ...via(who), outcome: "unavailable" });
       return unavailable(reply, error);
     }
   });
@@ -377,13 +371,13 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
         live: body.live as boolean | undefined,
         by: `owner:${who.owner.id}`,
       });
-      await audit("owner.ops.switch", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), evidenceOf(result.ok ? "ok" : result.reason));
+      await audit("owner.ops.switch", who.owner.id, await auditTarget(tripId, result.ok), evidenceOf(result.ok ? "ok" : result.reason));
       if (!result.ok) return reply.code(FEATURE_SWITCH_STATUS[result.reason]).send({ error: result.reason, message: result.message });
       // The row is committed: tell the running site now rather than at the next scheduled push. Never allowed to change this answer.
       try { deps.kick?.(result.tripId); } catch { /* the dashboard write stands */ }
       return { switch: result.switch, scope: result.scope, tripId: result.tripId, previous: result.previous, enabled: result.enabled, effectiveFrom: result.effectiveFrom };
     } catch (error) {
-      await audit("owner.ops.switch", who.owner.id, auditTarget(tripId), evidenceOf("unavailable"));
+      await audit("owner.ops.switch", who.owner.id, await auditTarget(tripId), evidenceOf("unavailable"));
       return unavailable(reply, error);
     }
   });

@@ -119,8 +119,13 @@ export interface ProviderCheckLoopDeps extends CheckDeps { env: NodeJS.ProcessEn
 
 /** Starts the daily check, or says nothing and starts nothing: `OWNER_PROVIDER_CHECKS_ENABLED` must be exactly "1" (spec 3). Returns the timer. */
 export function startProviderCheckLoop(deps: ProviderCheckLoopDeps): NodeJS.Timeout | null {
-  if (deps.env.OWNER_PROVIDER_CHECKS_ENABLED !== "1") return null;
   const log = deps.log ?? (() => {});
+  const raw = deps.env.OWNER_PROVIDER_CHECKS_ENABLED;
+  if (raw !== "1") {
+    if (raw) log(structuredLog("warn", "owner_provider_checks.not_enabled", { effect: "OWNER_PROVIDER_CHECKS_ENABLED is set but is not exactly 1: no provider is checked" }));
+    return null;
+  }
+  log(structuredLog("info", "owner_provider_checks.enabled", {}));
   let running = false;
   const tick = (): void => {
     if (running) return;

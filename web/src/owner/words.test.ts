@@ -43,7 +43,10 @@ describe("switchTitle", () => {
   it("makes words of a registry name", () => {
     expect(switchTitle("web_chat")).toBe("Web chat");
     expect(switchTitle("trip_logo")).toBe("Trip logo");
-    expect(switchTitle("whatsapp")).toBe("Whatsapp");
+    expect(switchTitle("whatsapp")).toBe("WhatsApp");
+    expect(switchTitle("whatsapp_identity_link")).toBe("WhatsApp identity link");
+    expect(switchTitle("telegram_identity_link")).toBe("Telegram identity link");
+    expect(switchTitle("single_identity_telegram_seen")).toBe("Single identity Telegram seen");
   });
 });
 

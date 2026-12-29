@@ -148,6 +148,22 @@ describe("the Live page's change: a feature switch changed", { skip: SKIP }, () 
     assert.equal(json.changes.filter((c) => c.kind === "switch_changed").length, 3);
     assert.equal(body.includes("sha256"), false);
   });
+
+  test("the snapshot names each trip that changed in the last day, active or not, and no quiet or retired one", async () => {
+    const [switched, moved, quiet, retired] = [await mkTrip(h.pool, { lifecycle: "draft" }), await mkTrip(h.pool, { lifecycle: "draft" }), await mkTrip(h.pool, { lifecycle: "draft" }), await mkTrip(h.pool, { lifecycle: "draft" })];
+    await h.pool.query("UPDATE control_plane.trips SET updated_at = now() - interval '3 days' WHERE id = ANY($1::text[])", [[switched, quiet]]);
+    await h.pool.query("UPDATE control_plane.trips SET slug = 'retired-' || slug WHERE id = $1", [retired]);
+    await history(h.pool, { switch: "web_chat", scope: "trip", trip: switched, on: true });
+    await history(h.pool, { switch: "web_chat", scope: "trip", trip: retired, on: true });
+    const { json, body } = await snapshot(h);
+    const slugs = (json as unknown as { tripSlugs: Record<string, string> }).tripSlugs;
+    const rows = await h.pool.query<{ id: string; slug: string; old: boolean }>("SELECT id, slug, updated_at < now() - interval '1 day' AS old FROM control_plane.trips");
+    const row = (id: string) => rows.rows.find((r) => r.id === id)!;
+    assert.equal(row(quiet).old, true, "the fixture's quiet trip is really old");
+    assert.equal(slugs[switched], row(switched).slug, "named by a switch change");
+    assert.equal(slugs[moved], row(moved).slug, "named because its row moved: the stream announces that as a lifecycle change");
+    assert.deepEqual([quiet in slugs, retired in slugs, body.includes("retired-")], [false, false, false]);
+  });
 });
 
 describe("an older database (no migration yet): the page still answers, the new fields are null, the relay's recordings stay quiet", { skip: SKIP }, () => {
