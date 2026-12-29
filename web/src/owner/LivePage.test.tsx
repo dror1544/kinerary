@@ -188,11 +188,22 @@ describe("the owner's Live page", () => {
     ] as LiveSnapshot["changes"] })) : undefined);
     renderPage();
     const timeline = await screen.findByRole("table", { name: "Trip changes" });
-    expect(within(timeline).getByText("Switch web_chat turned on for this trip")).toBeInTheDocument();
+    expect(within(timeline).getByText("Web chat turned on for this trip")).toBeInTheDocument();
     expect(within(timeline).getAllByRole("row")[1]).toHaveTextContent("alsace-2026");
     await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
     act(() => FakeEventSource.last.emit("change", { kind: "switch_changed", at: new Date().toISOString(), trip: "trip_japan00002", switch: "whatsapp", on: false, scope: "trip" }));
-    expect(await within(timeline).findByText("Switch whatsapp turned off for this trip")).toBeInTheDocument();
+    expect(await within(timeline).findByText("WhatsApp turned off for this trip")).toBeInTheDocument();
+  });
+
+  it("names a changed trip that is not active, and falls back to its id when the server sends no name", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ tripSlugs: { trip_draft00003: "oslo-2027" }, changes: [
+      { kind: "lifecycle", at: "2026-12-05T10:30:00Z", trip: "trip_draft00003", state: "draft", suspended: false },
+      { kind: "lifecycle", at: "2026-12-05T10:20:00Z", trip: "trip_gone000004", state: "draft", suspended: false },
+    ] })) : undefined);
+    renderPage();
+    const rows = within(await screen.findByRole("table", { name: "Trip changes" })).getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("oslo-2027");
+    expect(rows[2]).toHaveTextContent("trip_gone000004");
   });
 
   it("reads a switch change that names no trip or a different spelling without breaking", async () => {
@@ -201,7 +212,7 @@ describe("the owner's Live page", () => {
     ] as unknown as LiveSnapshot["changes"] })) : undefined);
     renderPage();
     const timeline = await screen.findByRole("table", { name: "Trip changes" });
-    expect(within(timeline).getByText("Switch web_chat turned off for every trip")).toBeInTheDocument();
+    expect(within(timeline).getByText("Web chat turned off for every trip")).toBeInTheDocument();
   });
 
   it("on a resync it reads the snapshot again and reopens the stream from the new cursor", async () => {

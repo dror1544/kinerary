@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { OwnerApiError } from "./owner-api";
 import { documentStoreLine, sendRefusalsLine } from "./ops-api";
-import { plural, tripStateWords, whenOrNever } from "./words";
+import { plural, switchTitle, tripStateWords, whenOrNever } from "./words";
 import { liveApi, type HealthStatus, type LiveChange, type LiveHealth, type LiveMessage, type LiveSnapshot, type LiveTripRow } from "./live-api";
 
 /**
@@ -47,13 +47,13 @@ function describeChange(change: LiveChange): string {
 }
 
 const SWITCH_SCOPE: Record<string, string> = { trip: "for this trip", all_trips: "for every trip", new_trips: "for new trips" };
-/** "Switch web_chat turned on for this trip". The server's field names are read in both spellings, and a missing one reads as nothing. */
+/** "Web chat turned on for this trip". The server's field names are read in both spellings, and a missing one reads as nothing. */
 function describeSwitchChange(change: Extract<LiveChange, { kind: "switch_changed" }>): string {
   const raw = change as unknown as Record<string, unknown>;
   const name = typeof raw.switch === "string" ? raw.switch : typeof raw.name === "string" ? raw.name : "";
   const on = typeof raw.on === "boolean" ? raw.on : raw.enabled === true;
   const scope = typeof raw.scope === "string" ? SWITCH_SCOPE[raw.scope] : undefined;
-  return `Switch ${name || "(unnamed)"} turned ${on ? "on" : "off"}${scope ? ` ${scope}` : ""}`;
+  return `${name ? switchTitle(name) : "An unnamed switch"} turned ${on ? "on" : "off"}${scope ? ` ${scope}` : ""}`;
 }
 
 const ROLE_LABEL: Record<string, string> = { organizer: "an organizer", member: "a group member", unknown: "someone not linked to the trip" };
@@ -141,7 +141,7 @@ export default function LivePage() {
   const data: LiveSnapshot | undefined = snapshot.data;
   // A health frame from the stream is newer than the snapshot's, but it may not carry the two facts the relay records (the snapshot does).
   const health = streamHealth ? { ...data?.health, ...streamHealth } : data?.health ?? null;
-  const slugOf = (id: string | null) => (id === null ? "All trips" : data?.trips.find((t) => t.id === id)?.slug ?? id);
+  const slugOf = (id: string | null) => (id === null ? "All trips" : data?.trips.find((t) => t.id === id)?.slug ?? data?.tripSlugs?.[id] ?? id);
   // The stream's changes first (newest), then the snapshot's, without the ones the stream already showed.
   const changeKey = (c: LiveChange) => `${c.kind}|${c.trip}|${c.at}${c.kind === "switch_changed" ? `|${describeSwitchChange(c)}` : ""}`;
   const seen = new Set(streamChanges.map(changeKey));

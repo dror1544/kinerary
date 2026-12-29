@@ -269,8 +269,13 @@ export interface AlertLoopDeps extends EvaluateDeps { env: NodeJS.ProcessEnv; in
 
 /** Starts the evaluation, or starts nothing: `OWNER_ALERTS_ENABLED` must be exactly "1" (spec 3). A failed pass is logged with a code and the next one runs. */
 export function startAlertLoop(deps: AlertLoopDeps): NodeJS.Timeout | null {
-  if (deps.env.OWNER_ALERTS_ENABLED !== "1") return null;
   const log = deps.log ?? (() => {});
+  const raw = deps.env.OWNER_ALERTS_ENABLED;
+  if (raw !== "1") {
+    if (raw) log(structuredLog("warn", "owner_alerts.not_enabled", { effect: "OWNER_ALERTS_ENABLED is set but is not exactly 1: no alert is evaluated" }));
+    return null;
+  }
+  log(structuredLog("info", "owner_alerts.enabled", { sends: Boolean(deps.recipientChatId) }));
   let running = false;
   const tick = (): void => {
     if (running) return;

@@ -158,6 +158,11 @@ export async function startSignup(
       );
     }
 
+    // 2. The pending request's row is locked BEFORE anything is read from it. A decision holds the same lock, so an approval that is
+    // committing now is waited for, and 2a then finds it. Read first and expired later, the approval was overwritten with 'expired' and the
+    // person could be given a second trip (boundary review 2026-12-29).
+    await client.query("SELECT 1 FROM control_plane.signup_approval_requests WHERE user_id = $1 AND state = 'pending' FOR UPDATE", [userId]);
+
     // 2a. Already approved? (partial unique index guarantees at most one)
     const approvedRow = await client.query<{ id: string; trip_id: string | null }>(
       "SELECT id, trip_id FROM control_plane.signup_approval_requests WHERE user_id = $1 AND state = 'approved'",
@@ -329,14 +334,23 @@ export type DecideSignupResult =
   | { outcome: "already_decided" }
   | { outcome: "error"; reason: "REQUEST_NOT_FOUND" };
 
+/** What the owner's page may be told besides: the request can still be rejected, not approved. */
+export type StaleSignupResult = { outcome: "refused"; reason: "REQUEST_EXPIRED" | "ACCOUNT_NOT_ACTIVE" };
+
 /**
  * The state change of a sign-up decision, after whoever is deciding has been authenticated: the Telegram tap (`processApprovalCallback`,
  * which has checked the sender, the HMAC and the expiry) and the owner's page (owner-ops.ts, which has checked the owner's session or key).
  * ONE function, so a request decided from either door ends in the same rows. The request row is locked, so two decisions racing each other
  * (either door, either way) serialise: one finds it pending and decides it, the other finds it decided and changes nothing.
  * Approving creates the draft trip and the owner's membership (`grantApproved`); it does not provision.
+ *
+ * `refuseStale` (the owner's page) also refuses to approve a request whose time has run out, or whose person's account is anything but
+ * active. It is asked here, under the lock, so nothing can change between the question and the grant. The Telegram door checks its token's
+ * own expiry before it comes here and does not ask about the account.
  */
-export async function decideSignupRequest(db: pg.Pool, requestId: string, action: "approve" | "reject"): Promise<DecideSignupResult> {
+export async function decideSignupRequest(db: pg.Pool, requestId: string, action: "approve" | "reject"): Promise<DecideSignupResult>;
+export async function decideSignupRequest(db: pg.Pool, requestId: string, action: "approve" | "reject", options: { refuseStale: true }): Promise<DecideSignupResult | StaleSignupResult>;
+export async function decideSignupRequest(db: pg.Pool, requestId: string, action: "approve" | "reject", options: { refuseStale?: boolean } = {}): Promise<DecideSignupResult | StaleSignupResult> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
@@ -359,6 +373,19 @@ export async function decideSignupRequest(db: pg.Pool, requestId: string, action
     }
 
     if (action === "approve") {
+      if (options.refuseStale) {
+        const now = await client.query<{ status: string; expired: boolean }>(
+          `SELECT u.status, (r.action_expires_at IS NOT NULL AND r.action_expires_at < clock_timestamp()) AS expired
+             FROM control_plane.signup_approval_requests r JOIN control_plane.users u ON u.id = r.user_id
+            WHERE r.id = $1 FOR SHARE OF u`,
+          [requestId],
+        );
+        const facts = now.rows[0];
+        if (facts?.status !== "active" || facts.expired) {
+          await client.query("ROLLBACK");
+          return { outcome: "refused", reason: facts?.status !== "active" ? "ACCOUNT_NOT_ACTIVE" : "REQUEST_EXPIRED" };
+        }
+      }
       const tripId = await grantApproved(client, requestId, req.user_id);
       await client.query("COMMIT");
       return { outcome: "approved", tripId };

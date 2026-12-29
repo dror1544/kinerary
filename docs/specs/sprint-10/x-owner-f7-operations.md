@@ -332,3 +332,13 @@ No high or medium finding. Fixed here:
 Left open, on purpose: the owner audit row is best effort (an action stands if the row cannot be written, with a log line); a
 database that accepts a connection and never answers stalls the refusal counter until the relay restarts (the relay's replies are
 unchanged); the wrapped admin functions still write their own audit rows as `admin:api-key`, beside the owner's row.
+
+### Second review (2026-12-29, fixed in #971)
+
+- **A sign-up again and an approval at the same moment no longer give one person two trips.** `startSignup` now locks the pending request
+  before it reads it, so it waits for an approval that is committing and then finds it. The race was older than F7 and reachable from the
+  Telegram button too.
+- **The expiry and account checks run under the request's lock**, inside `decideSignupRequest` (`refuseStale`), and an account that is
+  anything but `active` is refused. The Telegram button still does not ask about the account.
+- **No refusal keeps an id the caller made up.** The audit trail names a trip only when the trip exists; otherwise it says `not_found`, or
+  `unverified` when the database could not be asked.
