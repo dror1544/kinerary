@@ -15,9 +15,10 @@ python3 validate_bundle.py /tmp/intake-interviewer
 
 ```bash
 python3 render_interviewer.py --input setup.json --output /tmp/intake-interviewer \
-  --install-profile intakebot --workspace "$HOME/.hermes-workspaces/intakebot" \
-  --relay-url "$GATEWAY_RELAY_URL"
+  --install-profile intakebot --relay-url "$GATEWAY_RELAY_URL"
 ```
+
+The working directory is the new profile's own home (`terminal.cwd: ${HERMES_HOME}`), so relative paths stay inside the profile, as Hermes patch 0007 requires. `--workspace <absolute path>` puts it elsewhere, but only OUTSIDE the Hermes data folder: one under it but outside the profile is refused before anything is created, because 0007 would refuse every relative path into it.
 
 `--relay-url` is **required** whenever the overlay sets `gateway.multiplex_profiles: true` (it does today): the installer refuses without it, before creating anything, and appends `GATEWAY_RELAY_URL=<url>` to the new profile's `.env`. The URL is runtime input — supply your own relay's address; the template names none. `INSTALL.md` carries the same step for a manual install.
 
