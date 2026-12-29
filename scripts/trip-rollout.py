@@ -457,6 +457,8 @@ SELECT row_to_json(r) FROM (
 TRIP_SQL = """
 SELECT row_to_json(x) FROM (
   SELECT t.id, t.slug, t.lifecycle_state, (t.suspended_at IS NOT NULL) AS suspended,
+         -- Read through to_jsonb so a database from before the column reads "not marked" instead of failing.
+         (to_jsonb(t)->>'deletion_requested_at') IS NOT NULL AS being_deleted,
          t.current_release_id, t.previous_release_id,
          (SELECT iv.schema_version FROM control_plane.intake_versions iv
            WHERE iv.trip_id = t.id ORDER BY iv.version DESC LIMIT 1) AS data_schema,
@@ -573,6 +575,8 @@ def resolve_trip(cfg: Config, db: Db, slug: str) -> Trip:
         raise Refused(f"{slug} is a retired trip")
     if row["lifecycle_state"] not in ROLLOUT_STATES:
         raise Refused(f"{slug} is {row['lifecycle_state']}: it has no running site to roll out to")
+    if row["being_deleted"]:
+        raise Refused(f"{slug} is marked for deletion: its owner asked for it to be removed")
     if row["suspended"]:
         raise Refused(f"{slug} is suspended")
     if row["job_in_flight"]:

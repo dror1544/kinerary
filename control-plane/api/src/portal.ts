@@ -13,7 +13,7 @@ import {
 } from "./portal-email-auth.js";
 import { pickLanguage } from "./portal-email-templates.js";
 import { generatePlan, retryProvision } from "./planner.js";
-import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
+import { REMOVED_BY_OWNER_SQL, RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { FULL_SIGN_IN_REQUIRED, isFullSignInMethod, readSignInMethod, type SignInMethod } from "./sign-in-method.js";
 import { previewDeletion, shownTripName } from "./trip-deletion.js";
 import { requestDeletion } from "./trip-deletion-request.js";
@@ -1687,10 +1687,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId) || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(runtimeUsername) || password.length < 8 || password.length > 128) {
       return reply.code(400).send({ error: "INVALID_REQUEST" });
     }
+    // A removed trip's password rows stay until the purge; they sign nobody in, and the answer is the wrong-password one.
     const result = await deps.db.query<{ user_id: string; password_hash: string }>(
       `SELECT c.user_id, c.password_hash
        FROM control_plane.web_password_credentials c
        JOIN control_plane.users u ON u.id = c.user_id AND u.status = 'active'
+       JOIN control_plane.trips t ON t.id = c.trip_id AND NOT ${REMOVED_BY_OWNER_SQL}
        WHERE c.trip_id = $1 AND c.runtime_username = $2`,
       [tripId, runtimeUsername],
     );
@@ -1930,10 +1932,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // list the Mini App shows; an organizer's also include the trips they run.
       // A Telegram-minted session sees only the trips its Telegram account is
       // linked to (portal-scope.ts): the filter is in the query, not after it.
-      `SELECT trip_id AS id, dashboard_access FROM control_plane.trip_memberships
-        WHERE user_id = $1 AND status = 'active' AND (dashboard_access = true OR runtime_access = true)
-          AND ($2::text[] IS NULL OR trip_id = ANY($2::text[]))
-        ORDER BY created_at DESC`,
+      `SELECT m.trip_id AS id, m.dashboard_access FROM control_plane.trip_memberships m
+         JOIN control_plane.trips t ON t.id = m.trip_id
+        WHERE m.user_id = $1 AND m.status = 'active' AND (m.dashboard_access = true OR m.runtime_access = true)
+          AND ($2::text[] IS NULL OR m.trip_id = ANY($2::text[]))
+          AND NOT ${REMOVED_BY_OWNER_SQL}
+        ORDER BY m.created_at DESC`,
       [user.id, user.scope ? [...user.scope.tripIds] : null]);
     // Full detail only where the caller runs the trip; a runtime-only member gets the summary.
     return { trips: (await Promise.all(rows.rows.map((row) => row.dashboard_access ? tripDetail(deps, row.id, user.id, linkView(user)) : memberTripSummary(deps, row.id, user.id, linkView(user).labels)))).filter(Boolean) };
