@@ -1234,6 +1234,29 @@ class Ac2Refusals(DatabaseCase):
         self.assertEqual([ok], [t["slug"] for t in doc["trips"]])
         self.assertEqual([bad], [r["slug"] for r in doc["refused"]])
 
+    def mark_for_deletion(self, slug):
+        self.rig.sql.run("UPDATE control_plane.trips SET deletion_requested_at = now() WHERE slug = :'slug'", slug=slug)
+
+    def test_a_trip_its_owner_asked_to_remove_is_refused_at_plan(self):
+        slug = self.rig.trip("a")
+        self.mark_for_deletion(slug)
+        code, out, _, path, _ = self.rig.plan(self.rig.r2, [slug])
+        self.assertEqual(1, code)
+        self.assertIn("deletion", json.loads(path.read_text())["refused"][0]["reason"])
+
+    def test_a_trip_marked_after_the_plan_is_refused_at_execute_and_nothing_runs(self):
+        slug = self.rig.trip("a")
+        code, _, _, path, digest = self.rig.plan(self.rig.r2, [slug])
+        self.assertEqual(0, code)
+        self.mark_for_deletion(slug)
+        code, out, _ = self.rig.execute(path, digest)
+        self.assertEqual(1, code)
+        self.assertIn("REFUSED", out)
+        self.assertIn("deletion", out)
+        self.assertEqual([], self.rig.log("deploy.log"))
+        self.assertEqual([], self.rig.log("bridge.log"))
+        self.assertEqual([], self.rig.rollouts(slug))
+
     def test_a_vmid_that_is_now_another_container_is_refused(self):
         slug = self.rig.trip("a")
         self.rig.hostnames[str(self.rig.trips[slug]["vmid"])] = "trip-someone-else"

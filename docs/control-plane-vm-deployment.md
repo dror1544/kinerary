@@ -1005,6 +1005,23 @@ provisioning run (below): LXC, NPM host, DNS record and ingress rule all gone,
 the trip-mcp bridge stopped on its port, and the RPi4's cloudflared config
 byte-identical to before the run.
 
+### The owner's removal request (trip deletion, off by default)
+
+With the `trip_delete` switch on for a trip, its owner can ask on the dashboard for it to be removed. The API writes a
+row in `control_plane.trip_deletion_requests`; the worker runs it through the forced command
+`scripts/trip-teardown-host.py` (install: the script's own header). The worker needs `TRIP_TEARDOWN_SSH_HOST`,
+`_USER`, `_KEY` and `_KNOWN_HOSTS` (`vm.env.example`), with the key and the pin mounted into its container; no compose
+overlay mounts them yet. Unset, a request stays `requested` and the worker says `trip deletion: OFF` at start. Design and
+states: `docs/specs/sprint-10/x-trip-delete.md`.
+
+A request in state `close_failed` was given up on (the operator notice names it, the step and the code). Its trip stays
+marked, so nothing builds it. Fix the cause, then send it round again; the steps already done are kept:
+
+```sql
+UPDATE control_plane.trip_deletion_requests SET state = 'requested', attempts = 0, next_attempt_at = NULL
+ WHERE id = 'tdr_…' AND state = 'close_failed';
+```
+
 ## Organizer portal and runtime gateway (optional)
 
 Two more services, off unless asked for: **`portal`** (the `web/` single-page app

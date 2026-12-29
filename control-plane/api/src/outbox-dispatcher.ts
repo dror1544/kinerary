@@ -139,6 +139,20 @@ function operatorMessageTextFor(row: OutboxRow): string | null {
     return lines.join("\n");
   }
 
+  if (row.notification_type === "operator_trip_deletion_failed") {
+    const requestId = payloadString(row, "request_id");
+    const tripId = payloadString(row, "trip_id");
+    if (!requestId || !tripId) return null;
+    // Ids and the host's own step and code words only: the trip's name is not queued for this one.
+    return [
+      "🔴 Trip removal did not finish",
+      `Trip: ${tripId}`,
+      `Request: ${requestId}`,
+      `Step: ${payloadString(row, "failed_step") ?? "none"}  Code: ${payloadString(row, "safe_error_code") ?? "failed"}`,
+      "Status: close_failed. The trip stays marked for deletion and nothing retries it.",
+    ].join("\n");
+  }
+
   if (row.notification_type === "operator_provisioning_failed") {
     lines.unshift("🔴 Provisioning failed");
     // Operator-addressed, so the safe error code belongs here — the organizer
@@ -209,6 +223,14 @@ function messageTextFor(row: OutboxRow, options?: DispatchOptions): string | Int
       proactive: (row.payload?.proactive as ProactiveSettings | undefined) ?? null,
       groupBindingToken: options?.groupBindingToken ?? null,
     });
+  }
+  if (row.notification_type === "trip_deletion_failed") {
+    // The owner's copy of a removal the worker gave up on: no step, code or id (the operator has those).
+    const name = payloadString(row, "trip_title");
+    if (payloadString(row, "language") === "he") {
+      return `מחיקת הטיול${name ? ` „${name}”` : ""} עדיין לא הסתיימה. המפעילים קיבלו הודעה ויטפלו בזה, ואין צורך לעשות דבר.`;
+    }
+    return `Removing ${name ? `the trip "${name}"` : "your trip"} has not finished yet. The operators have been told and will look at it; there is nothing you need to do.`;
   }
   if (row.notification_type === "provisioning_failed") {
     // Deliberately no error code/detail here — payload.safe_error_code is an

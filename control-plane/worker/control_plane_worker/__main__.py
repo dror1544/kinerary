@@ -48,10 +48,15 @@ def poll_loop(
     monotonic: Callable[[], float] = time.monotonic,
     gateway_sweep: Any = None,
     usage_sweep: Any = None,
+    delete_sweep: Any = None,
 ) -> None:
     """The provisioner's loop: one job at a time; when there is none, the
     bridge probe (if due), the gateway reconcile (if due), the companion usage
-    read (if due), then a sleep.
+    read (if due), one trip-deletion request (if one is waiting), then a sleep.
+
+    The deletion run is last because it can take as long as the host does, up to
+    an hour and more while an interview is in progress; a build queued meanwhile
+    waits for it.
 
     The probe runs ONLY on an idle poll, in this same thread, so it can never
     race a provision re-wiring the same trip's bridge (issue #119). A failed
@@ -81,6 +86,12 @@ def poll_loop(
                         usage_sweep.maybe_run(should_stop=is_stopping)
                     except Exception as exc:
                         print(json.dumps({"event": "provisioner.companion_usage_failed",
+                                          "error": safe_failure_message(exc)}), flush=True)
+                if delete_sweep is not None:
+                    try:
+                        delete_sweep.maybe_run(should_stop=is_stopping)
+                    except Exception as exc:
+                        print(json.dumps({"event": "provisioner.trip_delete_failed",
                                           "error": safe_failure_message(exc)}), flush=True)
                 end = monotonic() + poll_seconds
                 while not is_stopping() and monotonic() < end:
@@ -296,6 +307,20 @@ def _usage_adapter(args: argparse.Namespace) -> Any:
     )
 
 
+def teardown_adapter(args: argparse.Namespace) -> Any:
+    """The channel to the host's trip teardown (trip_delete.py), or None when none of its four settings is set. A
+    half-set one, or a key or pin that is not a file, raises: a worker that started anyway would leave every removal
+    request waiting with nothing to say why."""
+    from .trip_delete import transport_from_settings
+
+    return transport_from_settings({
+        "TRIP_TEARDOWN_SSH_HOST": args.trip_teardown_ssh_host or "",
+        "TRIP_TEARDOWN_SSH_USER": args.trip_teardown_ssh_user or "",
+        "TRIP_TEARDOWN_SSH_KEY": args.trip_teardown_ssh_key or "",
+        "TRIP_TEARDOWN_SSH_KNOWN_HOSTS": args.trip_teardown_ssh_known_hosts or "",
+    })
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI surface, separated from main() so the defaults are testable.
 
@@ -420,6 +445,18 @@ def build_parser() -> argparse.ArgumentParser:
                            default=os.environ.get("TRIP_CONTAINER_BRIDGE_URL") or "",
                            help="http(s)://<host>[:<port>] of the shared bridge as a trip CONTAINER reaches it; "
                                 "exactly the host's own TRIP_CONTAINER_BRIDGE_URL (TRIP_CONTAINER_BRIDGE_URL)")
+    # Trip deletion (docs/specs/sprint-10/x-trip-delete.md): a forced-command SSH key (scripts/trip-teardown-host.py) on
+    # the control-plane host, which removes a trip an owner asked to remove. All four or none; none means no request is
+    # ever run, and the worker says so at start. The key is its own, and the host key is pinned: this channel removes trips.
+    provision.add_argument("--trip-teardown-ssh-host", default=os.environ.get("TRIP_TEARDOWN_SSH_HOST"),
+                           help="the control-plane host's address as the worker reaches it (TRIP_TEARDOWN_SSH_HOST)")
+    provision.add_argument("--trip-teardown-ssh-user", default=os.environ.get("TRIP_TEARDOWN_SSH_USER"),
+                           help="the host user whose authorized_keys line forces trip-teardown-host.py "
+                                "(TRIP_TEARDOWN_SSH_USER)")
+    provision.add_argument("--trip-teardown-ssh-key", default=os.environ.get("TRIP_TEARDOWN_SSH_KEY"),
+                           help="the private key for that user (TRIP_TEARDOWN_SSH_KEY)")
+    provision.add_argument("--trip-teardown-ssh-known-hosts", default=os.environ.get("TRIP_TEARDOWN_SSH_KNOWN_HOSTS"),
+                           help="a known_hosts file pinning the host; required (TRIP_TEARDOWN_SSH_KNOWN_HOSTS)")
     provision.add_argument("--trip-routing", type=_choice_of("TRIP_ROUTING", TRIP_ROUTINGS),
                            default=os.environ.get("TRIP_ROUTING") or "host",
                            help="host (default) | wildcard — see above (TRIP_ROUTING)")
@@ -579,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             db_url = read_secret_file(args.database_url_file)
             _warn_if_retired_seed_password_is_set()
             _refuse_unsafe_key_and_bridge_settings(args)
+            teardown = teardown_adapter(args)
             # Said at every start, because both are chosen by an environment
             # variable and neither shows in a conversation: `wildcard` means a
             # new trip gets no DNS record or proxy host, `shared` means the
@@ -901,6 +939,11 @@ def main(argv: list[str] | None = None) -> int:
                 db_url, _usage_adapter(args), interval_minutes=args.companion_usage_minutes,
             )
             print(usage_sweep.describe(), flush=True)
+            # An owner's removal requests (trip_delete.py): off, and said so, until the teardown channel is configured.
+            from .trip_delete import TripDeleteSweep
+            delete_sweep = TripDeleteSweep(db_url, teardown,
+                                           operator_chat_id=os.environ.get("CONTROL_PLANE_OPERATOR_CHAT_ID", ""))
+            print(delete_sweep.describe(), flush=True)
             import signal
             stopping = False
             def _stop(_sig: int, _frame: object) -> None:
@@ -908,7 +951,8 @@ def main(argv: list[str] | None = None) -> int:
                 stopping = True
             signal.signal(signal.SIGTERM, _stop)
             signal.signal(signal.SIGINT, _stop)
-            poll_loop(worker_obj, bridge_sweep, args.poll_seconds, lambda: stopping, gateway_sweep=gateway_sweep, usage_sweep=usage_sweep)
+            poll_loop(worker_obj, bridge_sweep, args.poll_seconds, lambda: stopping, gateway_sweep=gateway_sweep, usage_sweep=usage_sweep,
+                      delete_sweep=delete_sweep)
             return 0
         if args.command == "reconcile-gateways":
             from .gateway_reconcile import GatewayReconcileSweep, format_plan, set_pin

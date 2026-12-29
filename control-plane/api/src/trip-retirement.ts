@@ -24,3 +24,11 @@ export const RETIRED_SLUG_PREFIX = "retired-";
  * is aliased `t`, which every current call site already does.
  */
 export const NOT_RETIRED_SQL = `t.slug NOT LIKE '${RETIRED_SLUG_PREFIX}%'`;
+
+/**
+ * SQL fragment true for a trip its owner asked to remove whose site is already gone: marked for deletion AND retired (the
+ * host retires the slug in the step that closes the chats, after the infrastructure is removed). Narrower than
+ * NOT_RETIRED_SQL on purpose: a cleared trip's slug is retired too, and its owner still has it. A marked trip whose
+ * slug is not retired yet is still live. Assumes the alias `t`.
+ */
+export const REMOVED_BY_OWNER_SQL = `(t.deletion_requested_at IS NOT NULL AND t.slug LIKE '${RETIRED_SLUG_PREFIX}%')`;

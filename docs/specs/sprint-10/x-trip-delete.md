@@ -515,6 +515,35 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
   non-blocking per-trip lock for their whole run; a second is refused `already_running` (the plan mode takes none).
 - The purge phase is claimed when `purge_after` has passed and the request is `closed` (not `held`).
 
+As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the points the text above left open):
+
+- **The channel** is `TRIP_TEARDOWN_SSH_HOST`, `_USER`, `_KEY` and `_KNOWN_HOSTS`. All four or none: with none the
+  sweep claims nothing and the worker says so at start; with some, or a key or pin that is not a file, the worker
+  refuses to start. There is no default and no trust-on-first-use.
+- **What is claimed:** `remove_all` and `delete_draft` only, in `requested`, or in `closing` with no live lease and
+  `next_attempt_at` due. Keep memories waits for S4. The claim is committed before the command is sent, the lease is
+  5 minutes renewed every 30 seconds, and each run has its own lease owner. The sweep does not read the `trip_delete`
+  switch: a request row exists only because the owner's route accepted it.
+- **A build or a rollout that may be running** holds the request back without using an attempt: a provision job that
+  is not `succeeded`, `failed` or `cancelled`; a `failed` or `cancelled` one whose last heartbeat is under an hour old
+  (four job leases: the heartbeat stops when the job leaves `leased`, and the deploy runs on); or a
+  `trip-rollout.py` rollout `running` and under four hours old. The rollout command refuses a marked trip, and so does
+  `reconcile_companion`; the gateway reconcile stops its companion (`TEARDOWN`).
+- **Attempts:** at most 8 runs, counted at the claim, so a run that takes its worker down is counted too. The waits
+  are 5, 10, 20, 40, then 60 minutes. A refusal or failure that no later run can change (`slug_taken` on every failed
+  step, `profile_protected`) ends it at once.
+- **Giving up** sets the state `close_failed` (new), which nothing claims. One `operator_trip_deletion_failed` notice
+  (ids, step, code) and one `trip_deletion_failed` message to the owner are queued: the owner's verified Telegram
+  identity, else the Telegram chat the owner's own interview was held in, else nobody (logged `owner_not_told`).
+  Never WhatsApp.
+  An operator sends it round again by setting the row back to `requested` (`docs/control-plane-vm-deployment.md`).
+- **Success** is exit 0, `ok`, this request, and every step done or nothing to do: `closed`, `closed_at`, and
+  `purge_after` seven days later, with a `trip.deletion_closed` audit row.
+- **A removed trip** (marked and its slug retired) is not in `GET /v1/trips` and its trip password signs nobody in.
+  The owner's "being removed" row is S5's; `GET /v1/trips/:id` is unchanged.
+- **A name is not given to another trip** while a trip that held it has a request with no `closed_at`.
+- One run is synchronous on the worker's idle loop, so a build queued during it waits, up to the interviewer's hour.
+
 ### Never racing a build (the reason #390 was split out)
 
 - The request route locks `trips` only, waits at most half a second for it, and reads the trip's jobs before and under
@@ -753,8 +782,8 @@ shape; a code-only rollback leaves them unread`:
   'password_reset', 'invite', 'trip_password', 'telegram'))`, written by every `createWebSession` caller.
 - `trip_deletion_requests`: id, trip_id (text, format-checked, **no foreign key**, so it outlives the purge as the
   tombstone), choice `archive | restore | remove_all | delete_draft`, requested_by, requested_at, running_now,
-  state `requested | closing | closed | held | purging | purged | purge_failed | archived | restored`, purge_after,
-  lease_owner, lease_expires_at, steps jsonb (step name, result, counts, at), report jsonb (counts only). It is the
+  state `requested | closing | close_failed | closed | held | purging | purged | purge_failed | archived | restored`,
+  purge_after, attempts, next_attempt_at, lease_owner, lease_expires_at, steps jsonb (step name, result, counts, at), report jsonb (counts only). It is the
   worker's queue ("The work queue is the request table"). State also takes `snapshotting`, `frozen` and
   `snapshot_failed`.
 - `trip_memory_snapshots` (trip_id, made_at, manifest_digest, allow_list_version, counts) and `trip_memory_items`
