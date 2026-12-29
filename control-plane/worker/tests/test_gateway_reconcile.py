@@ -1493,7 +1493,7 @@ class SweepTests(unittest.TestCase):
         import importlib.util
         from pathlib import Path
         spec = importlib.util.spec_from_file_location(
-            "teardown_for_test", Path(__file__).resolve().parents[3] / "scripts" / "teardown-trip.py")
+            "teardown_for_test", Path(__file__).resolve().parents[3] / "scripts" / "trip_teardown.py")
         teardown = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(teardown)
         t = self.trip(slug="rome-2026", profile="romeprofile")

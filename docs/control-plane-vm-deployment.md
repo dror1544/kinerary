@@ -654,12 +654,121 @@ reach the room through them) and leaves `$HERMES_RELAY_MEDIA_DIR` readable by
 exact path only; and `0006-spillover-session-scope`, under which a tool result
 too large for the context is saved in a directory of the session that made it
 and is read, by its exact path, by that session alone (the directory cannot be
-searched or listed, and no message can attach it). The image running on
+searched or listed, and no message can attach it); and `0007-profile-boundary`,
+under which each profile's file tools stay inside that profile: they read,
+search, list, write and patch nothing under the profiles root outside it and
+nothing of the root's own files, and not the profile's own `auth.json`, `.env`
+and `config.yaml`; and `0008-search-arguments-are-values`, under which the text of a
+search (its pattern, its file filter, its directory) is passed to ripgrep, grep and
+find as a value and never read as one of their options; and `0009-requested-profile-must-apply`, under which a
+profile that was asked for and cannot be applied stops the start (exit 1, one stderr line) instead of running in the
+default home (its refusal line names the exception type, never its message), and each gateway logs
+`profile boundary: <state>` once at start (checked after a rollout, below). And `0010-profile-loaded-not-written`, under which a profile's file tools (`write_file`, `patch`,
+text-to-speech output, `skill_manage`) do not write what Hermes loads or runs from that profile (`hooks/`, `plugins/`,
+`scripts/`, `cron/`, `home/`, `lib/`, `SOUL.md` and the other instruction files, its control files; `write_file` and `patch` also not
+`skills/`), and the scheduled-job tool refuses a job that runs a `script`, a script `monitor`, `no_agent` or a `workdir` (a
+scheduled message still works); only in the `profile` state, so a gateway that is not started with `-p <name>` has none of it. For `0007` to protect a
+profile its gateway must be in the profile state, which it is when started as
+`hermes -p <name> gateway run` (the profile argument re-homes the process), and a
+relative path must resolve inside the profile, which needs `terminal.cwd:
+${HERMES_HOME}` in that profile's `config.yaml`. The templates carry it for new
+profiles; a profile that already has a `terminal:` block keeps its own. Existing profiles get it
+from `vm-profile-boundary-rollout.py` ("Turn the boundary's working directory on", below), not by hand. After a rollout that carries 0009, run the check below on each profile's gateway. The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
 `hermes-image-check.sh` reports the running set as different from the
 checkout's (`hermes-image-check.sh:52-55`).
+
+**Turn the boundary's working directory on for the profiles that exist.** Once, after the image that carries 0007 to 0010
+is running. Those four ship as one image, and `terminal.cwd` is never set on an image without 0010: the tool reads the
+running container's patch manifest and refuses unless it carries all four exactly as this checkout has them
+(when their contents differ, run it from the commit the image was built from).
+
+```bash
+cd /opt/kinerary
+sudo control-plane/deployment/vm-profile-boundary-rollout.py                            # the plan; changes nothing
+sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute --profile <name> # a test trip first
+sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute                  # every live trip, trip-intake last
+sudo kinerary-cp-release verify                                                         # the gateways have their tools back
+```
+
+For each running gateway of a trip in use, one at a time: it refuses if a turn is in flight, copies `config.yaml` aside
+(under `/var/lib/kinerary-cp-release/profile-cwd/`, root only: it holds credentials), sets the key, refuses to restart if
+any other key changed (it names the key, never a value), looks for a turn again, restarts that gateway, and runs the check
+below. It stops at the first failure and prints each profile's undo. Running it again is safe and is how to go on: a
+profile that is already set is checked, and restarted only if its gateway started before its `config.yaml` was last
+written. The second look for a turn and the restart are two steps, so a turn that starts in the moment between them is cut.
+A restart also applies any earlier edit of that
+`config.yaml` its gateway had not loaded; the plan says which profiles have one. A running gateway that is neither the interview's nor a live trip's is skipped
+unless it is named with `--profile`. The plan exits 1 when a run would refuse any profile it lists.
+It does not test a relative read: it says so for each profile, and that is tested by a message to a test trip's own bot,
+never to a real trip's.
+
+- **Between the image upgrade and this step** a gateway already runs inside its boundary, and a relative path starts at the
+  data root, above every profile. A relative read, search or write that names another profile, or the root, is refused; one
+  that names the profile's own files from the root (`profiles/<name>/...`) works, and one written from inside the profile
+  (`references/x.md`) is refused until the key is set. No relative path reaches another trip's file
+  (`tests/scripts/test_hermes_patch_profile_startup.py`,
+  `test_between_the_new_image_and_the_key_a_relative_path_never_reaches_another_profile`). That holds for a profile with no
+  `terminal.cwd`; one that points somewhere else starts there, under the same rules.
+- **Going back to the older image, in this order:** (1) list EVERY profile that has the key, running or not, whoever set it (a run
+  that was stopped, and a template, set it too): `sudo sh -c 'grep -HnE "cwd:.*HERMES_HOME" /opt/hermes-data/profiles/*/config.yaml'`.
+  (2) For each, while no turn is running, run its undo: the two commands the tool printed, kept since before it wrote the key in
+  `/var/lib/kinerary-cp-release/profile-cwd/<name>.undo.txt`. It REMOVES a key that was absent before, and puts back a value
+  that was there. A profile with no such file got the key from a template: `docker exec hermes hermes -p <name> config unset
+  terminal.cwd`, then restart it. (3) Run (1) again: it prints nothing. (4) Only then go back to the older image. In the other order the older
+  image, which lacks 0010, starts with the key set, and a relative `hooks/x.py` written by the companion lands in the profile's
+  own `hooks/`, which Hermes runs (same test file,
+  `test_the_key_on_an_image_without_the_patches_puts_a_relative_hook_in_the_profile`).
+
+**Check each profile's gateway after a rollout that carries 0009.** Not a bare
+`grep 'profile boundary:' gateway.log | tail -1`: a gateway that failed to start writes
+nothing, so the previous start's line stays last and passes; and a grep that is not
+anchored matches any line that merely contains the words. The check below passes only when
+the supervisor says the gateway has been up for at least 60 seconds, the last
+`profile boundary:` line is Hermes' own record in full (`<timestamp> INFO[ [<session>]]
+gateway.run: profile boundary: <state>`, to the end of the line), it says `profile`, and
+its timestamp is not before the moment that process started (and not more than a minute ahead of
+the clock). `<name>` is the profile name, `<profile-home>` its folder (`<hermes root>/profiles/<name>`),
+`<hermes-container>` the Hermes container. Hermes stamps a log line with its process's local time
+(Python's default `logging` clock; nothing at `4097709b0c` sets the process zone, only the separate
+`HERMES_TIMEZONE` for message text), so the check assumes that process and `docker exec` see the same
+zone: the container's, with no `TZ` in the profile's `.env`. A line stamped in the future (a gateway zone
+ahead of the container's) is refused and a zone behind it fails the check, safely; an offset that happens
+to equal a stale line's age is not caught.
+
+```bash
+docker exec -i <hermes-container> sh -s <name> <profile-home> <<'CHECK'
+name=$1; home=$2
+up=$(/command/s6-svstat "/run/service/gateway-$name" | sed -n 's/^up ([^)]*) \([0-9][0-9]*\) seconds.*/\1/p')
+[ "${up:-0}" -ge 60 ] || { echo "FAIL: gateway-$name is down or has been up for less than 60 s (${up:-not up})"; exit 1; }
+now=$(date +%s)
+since=$(date -d "@$(( now - up ))" '+%Y-%m-%d %H:%M:%S')
+limit=$(date -d "@$(( now + 60 ))" '+%Y-%m-%d %H:%M:%S')
+line=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO( \[[^] ]+\])? gateway\.run: profile boundary: (profile|default|none|unknown)$' "$home/logs/gateway.log" | tail -1)
+[ -n "$line" ] || { echo "FAIL: no whole 'profile boundary:' line in $home/logs/gateway.log"; exit 1; }
+case $line in
+  *' gateway.run: profile boundary: profile') ;;
+  *) echo "FAIL: this gateway runs without the profile boundary: $line"; exit 1 ;;
+esac
+printf '%s\n' "$line" | awk -v since="$since" -v limit="$limit" 'substr($0, 1, 19) >= since && substr($0, 1, 19) <= limit { ok = 1 } END { exit !ok }' \
+  || { echo "FAIL: the last boundary line is not from this start (it must be between $since and $limit): $line"; exit 1; }
+echo "OK: $line"
+CHECK
+```
+
+`s6-svstat` prints `up (pid N) S seconds` (Hermes' own supervisor wrapper reads the same line,
+`hermes_cli/service_manager.py`); the pattern also accepts `(pid N pgid N)`.
+
+Any `FAIL` line means that gateway is not proven to be inside its profile: wait out the
+minute and run it again, then read the log. `default` is what a gateway started without a
+profile says, and what a plain install says (not `none`: see "0007-profile-boundary" in the
+patches' README for the two rare states). The check reads whole log lines, so a log message
+with an embedded newline whose second line imitates the record would pass it, and a chat
+message that reaches the log can carry such a line. The record must therefore also fall inside
+the start window and the service must have been up for a minute: these narrow it to a message
+logged in the same seconds as the start, but do not rule it out.
 
 ### The fleet monitor — bootstrapped, not assembled
 

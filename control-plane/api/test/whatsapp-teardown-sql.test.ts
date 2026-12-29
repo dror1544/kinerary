@@ -14,7 +14,7 @@ import { testDatabaseUrl } from "./support/test-database.js";
 import { freshDatabase, mkTrip, mkWhatsappTrip, openBinding, waGroupId, waOldGroupAddress, waSender } from "./support/whatsapp-fixture.js";
 
 const SKIP = !testDatabaseUrl();
-const SCRIPT = fileURLToPath(new URL("../../../scripts/teardown-trip.py", import.meta.url));
+const SCRIPT = fileURLToPath(new URL("../../../scripts/trip_teardown.py", import.meta.url));
 
 /** The transaction `retire_in_db` sends for this trip, rendered by the script with psql replaced. */
 function renderRetire(trip: { id: string; slug: string }): string {

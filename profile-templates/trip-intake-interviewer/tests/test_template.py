@@ -18,6 +18,24 @@ class Tests(unittest.TestCase):
   d=json.loads((ROOT/'example.setup.json').read_text()); d['backend']['enrollment_required']=False; td,o,c=self.go(d); self.addCleanup(td.cleanup); self.assertNotEqual(c.returncode,0); self.assertIn('enrollment verification',c.stderr)
  def test_refuses_nonempty_output(self):
   td=tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup); out=Path(td.name)/'bundle'; out.mkdir(); (out/'keep').write_text('x'); cp=subprocess.run(['python3',str(ROOT/'render_interviewer.py'),'--input',str(ROOT/'example.setup.json'),'--output',str(out)],text=True,capture_output=True); self.assertNotEqual(cp.returncode,0); self.assertIn('output is not empty',cp.stderr)
+ def test_rendered_overlay_sets_the_working_directory_to_the_profiles_own_home(self):
+  # See the companion's twin of this test: a relative path of a file tool resolves against the working directory, which
+  # is the Hermes data directory, not the profile. The interviewer's turns are routed through a multiplexed gateway, so
+  # the reference has to be one Hermes expands for a routed profile too (patch 0007 makes the policy builder do it).
+  import yaml
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'profile'/'config.overlay.yaml').read_text())
+  self.assertEqual(overlay['terminal'],{'cwd':'${HERMES_HOME}'})
+  raw=(ROOT/'templates'/'config.overlay.yaml.tpl').read_text()
+  self.assertIn('cwd: $${HERMES_HOME}',raw)
+  self.assertNotRegex(raw,r'cwd:\s*/')
+ def test_the_hand_merged_interviewer_config_template_sets_it_too(self):
+  # .agents/skills/trip-intake-interviewer/config.yaml.template is what the live trip-intake profile's config.yaml is
+  # reconciled from by hand (its own header says so; nothing reads it). Plain YAML, no renderer: one dollar.
+  import yaml
+  text=(ROOT.parents[1]/'.agents'/'skills'/'trip-intake-interviewer'/'config.yaml.template').read_text()
+  self.assertEqual(yaml.safe_load(text)['terminal'],{'cwd':'${HERMES_HOME}'})
+  self.assertNotRegex(text,r'cwd:\s*/')
  # --- #31: multiplex_profiles: true must travel with a GATEWAY_RELAY_URL stamp ---
  def install(self,*extra):
   """Run a real install against a TEMP HOME with a fake `hermes` on PATH; never touches ~/.hermes."""

@@ -1013,9 +1013,9 @@ describe("chat binding codes against PostgreSQL", { skip: SKIP }, () => {
      * issue #661). It fails loudly if the constant moves.
      */
     const expireCodesSql = (tripId: string): string => {
-      const source = readFileSync(new URL("../../../scripts/teardown-trip.py", import.meta.url), "utf8");
+      const source = readFileSync(new URL("../../../scripts/trip_teardown.py", import.meta.url), "utf8");
       const match = /^EXPIRE_CHAT_BINDING_CODES = """(.*?)"""/ms.exec(source);
-      assert.ok(match, "scripts/teardown-trip.py no longer defines EXPIRE_CHAT_BINDING_CODES as a triple-quoted string");
+      assert.ok(match, "scripts/trip_teardown.py no longer defines EXPIRE_CHAT_BINDING_CODES as a triple-quoted string");
       assert.match(match[1]!, /\{id\}/);
       return match[1]!.replaceAll("{id}", tripId);
     };

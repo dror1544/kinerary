@@ -276,7 +276,7 @@ class InsideARealHermes(unittest.TestCase):
         through_0005 = cls.work / "through-0005"
         through_0005.mkdir()
         for p in sorted(PATCHES.glob("*.patch")):
-            if p != PATCH:
+            if p.name < PATCH.name:  # the stock tree is the five before 0006, not the set minus it (0007 needs 0006)
                 shutil.copy(p, through_0005 / p.name)
         for tree, patches in ((cls.stock, through_0005), (cls.patched, PATCHES)):
             done = subprocess.run(["bash", str(BUILD), "--patches", str(patches), "--apply-only", str(tree)],

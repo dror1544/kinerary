@@ -30,7 +30,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trip_container_fixtures as fx  # noqa: E402
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "teardown-trip.py"
+# The teardown moved into an importable module (scripts/trip_teardown.py); scripts/teardown-trip.py is its command line.
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "trip_teardown.py"
 spec = importlib.util.spec_from_file_location("teardown_trip_routing", SCRIPT)
 teardown = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(teardown)
@@ -43,7 +44,7 @@ HOST_TOPOLOGY = {
     "proxmox": {"node": "pve", "vmid": "205", "lxc": {
         "name": "trip-japan-2026", "template": "t", "storage": "s", "cores": 2, "memory_mb": 1024, "disk_gb": 8,
         "bridge": "vmbr0", "ipv4": "192.0.2.210/24", "gateway": "192.0.2.1", "nameserver": "192.0.2.2",
-        "nfs_host_dir": "/mnt/pve/nfs/trip_9f2c11aa4d", "nfs_mount_path": "/nfs/trip_9f2c11aa4d"}},
+        "nfs_host_dir": "/mnt/pve/nfs/trip_abcdefgh12", "nfs_mount_path": "/nfs/trip_abcdefgh12"}},
     "npm": {"hostname": "japan-2026.example.invalid", "forward_host": "192.0.2.210", "forward_port": 8080},
     "cloudflare": {"tunnel_id": "t", "hostname": "japan-2026.example.invalid", "service": "http://127.0.0.1:8080"},
 }

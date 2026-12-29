@@ -24,10 +24,10 @@ def read(path: str) -> str:
 
 WORKER = "control-plane/worker/control_plane_worker/gateway_reconcile.py"
 RELEASE = "control-plane/deployment/vm-release.py"
-TEARDOWN = "scripts/teardown-trip.py"
+# the teardown moved into an importable module; scripts/teardown-trip.py is its command line
+TEARDOWN = "scripts/trip_teardown.py"
 WAIT = "control-plane/api/src/relay/gateway-wait.ts"
 HOST = "scripts/companion-install-host.sh"
-MIGRATION = "control-plane/db/migrations/20261021100000_companion_gateways.sql"
 DOC = "docs/control-plane-vm-deployment.md"
 
 
@@ -108,11 +108,20 @@ class OneReasonSet(unittest.TestCase):
         return set(re.findall(r'"([A-Z_]+)"', block.group(1)))
 
     def test_the_reasons_the_worker_can_write_are_exactly_the_ones_both_tables_accept(self):
-        migration = read(MIGRATION)
-        checks = re.findall(r"reason\s+(?:text NOT NULL )?(?:text )?CHECK \(reason IN \((.*?)\)\)", migration, re.S)
-        self.assertEqual(len(checks), 2, "both tables carry the reason CHECK")
-        for check in checks:
-            self.assertEqual(set(re.findall(r"'([A-Z_]+)'", check)), self.reasons_in_worker())
+        # The LAST definition of each table's CHECK, whichever migration it is in: a later one may drop and re-add it.
+        latest = {}
+        for path in sorted((ROOT / "control-plane/db/migrations").glob("*.sql")):
+            sql = path.read_text(encoding="utf-8")
+            for table in ("companion_gateways", "companion_gateway_events"):
+                created = re.search(rf"CREATE TABLE (?:IF NOT EXISTS )?control_plane\.{table} \((.*?)\n\);", sql, re.S)
+                for found in ([created.group(1)] if created else []) + re.findall(
+                        rf"ALTER TABLE control_plane\.{table} ADD CONSTRAINT {table}_reason_check (.*?);", sql, re.S):
+                    check = re.search(r"CHECK \(reason IN \((.*?)\)\)", found, re.S)
+                    if check:
+                        latest[table] = set(re.findall(r"'([A-Z_]+)'", check.group(1)))
+        self.assertEqual(set(latest), {"companion_gateways", "companion_gateway_events"}, "both tables carry the reason CHECK")
+        for table, accepted in latest.items():
+            self.assertEqual(accepted, self.reasons_in_worker(), table)
 
     def test_every_reason_decide_returns_is_in_that_set(self):
         used = set(re.findall(r'Decision\("(?:running|stopped)", "([A-Z_]+)"', read(WORKER)))
