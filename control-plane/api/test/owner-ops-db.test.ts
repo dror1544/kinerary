@@ -27,7 +27,7 @@ import { createOwnerAccount } from "../src/owner-auth.js";
 import { RETRY_ADVICE_STATES } from "../src/owner-ops.js";
 import type { OwnerDependencies } from "../src/owner-routes.js";
 import { totpCode } from "../src/owner-totp.js";
-import { processApprovalCallback, startSignup, type NotificationAdapter, type SignupConfig } from "../src/signup.js";
+import { decideSignupRequest, processApprovalCallback, startSignup, type NotificationAdapter, type SignupConfig } from "../src/signup.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
 process.env.CONTROL_PLANE_ALLOW_UNSEALED_RELEASE = "1";
@@ -596,6 +596,67 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
       assert.equal((await requestRow(old.requestId)).state, "rejected");
     });
 
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    test("an approval that commits while the same person signs up again is kept: one trip, no second request", async () => {
+      const first = await signup("Raced Person");
+      await pool.query("UPDATE control_plane.signup_approval_requests SET action_expires_at = now() - interval '1 second' WHERE id = $1", [first.requestId]);
+      const identity: VerifiedTelegramIdentity = { provider: "telegram", providerSubjectDigest: digestTelegramId(first.telegramId), providerSubjectId: first.telegramId, displayName: "Raced Person" };
+      const holder = await pool.connect();
+      let approve: ReturnType<typeof decideSignupRequest>; let again: ReturnType<typeof startSignup>;
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT 1 FROM control_plane.signup_approval_requests WHERE id = $1 FOR UPDATE", [first.requestId]);
+        approve = decideSignupRequest(pool, first.requestId, "approve"); approve.catch(() => {});
+        await pause(150);
+        again = startSignup(pool, identity, "x", signupConfig, notifier); again.catch(() => {});
+        await pause(150);
+        await holder.query("COMMIT");
+      } finally { holder.release(); }
+      const [decided, resignup] = [await approve, await again];
+      assert.equal(decided.outcome, "approved");
+      assert.deepEqual([resignup.status, resignup.requestId], ["approved", first.requestId]);
+      const rows = (await pool.query("SELECT id, state FROM control_plane.signup_approval_requests WHERE user_id = (SELECT user_id FROM control_plane.signup_approval_requests WHERE id = $1)", [first.requestId])).rows;
+      assert.deepEqual(rows, [{ id: first.requestId, state: "approved" }]);
+    });
+
+    test("an account suspended, or a request that expires, while the approval waits for the row is still refused; so is an account that is not active at all", async () => {
+      const app = appWith();
+      const s = await freshOwner(app, "dror");
+      const ask = (requestId: string) => send(app, "POST", `/v1/owner/ops/signups/${requestId}/decide`, asSession(s), { decision: "approve" });
+      const setUser = (requestId: string, status: string) => pool.query("UPDATE control_plane.users SET status = $2 WHERE id = (SELECT user_id FROM control_plane.signup_approval_requests WHERE id = $1)", [requestId, status]);
+      const person = await signup("Suspended Meanwhile");
+      const holder = await pool.connect();
+      let answer: ReturnType<typeof ask>;
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT 1 FROM control_plane.signup_approval_requests WHERE id = $1 FOR UPDATE", [person.requestId]);
+        answer = ask(person.requestId);
+        await pause(250);
+        await setUser(person.requestId, "suspended");
+        await holder.query("COMMIT");
+      } finally { holder.release(); }
+      const refused = await answer;
+      assert.deepEqual([refused.statusCode, refused.json()], [409, { error: "ACCOUNT_NOT_ACTIVE" }]);
+      assert.deepEqual([(await requestRow(person.requestId)).state, (await requestRow(person.requestId)).trip_id], ["pending", null]);
+      const pending = await signup("Pending Account");
+      await setUser(pending.requestId, "pending");
+      assert.deepEqual((await ask(pending.requestId)).json(), { error: "ACCOUNT_NOT_ACTIVE" });
+    });
+
+    test("a made-up trip id is not kept by a refusal that never looked the trip up", async () => {
+      const app = appWith();
+      const s = await freshOwner(app, "dror");
+      const madeUp = "trip_DanaCohenHasEpilepsy01";
+      for (const body of [{ switch: "nope", on: true }, { switch: "web_chat", on: "x" }, { switch: "web_chat", on: true, live: "yes" }, {}]) {
+        const refused = await send(app, "POST", `/v1/owner/ops/trips/${madeUp}/switches`, asSession(s), body);
+        assert.ok(refused.statusCode === 400 || refused.statusCode === 422, refused.body);
+      }
+      assert.deepEqual(await opsAudit(madeUp), []);
+      const mine = (await opsAudit("not_found")).filter((r) => r.actor_ref === `owner:${s.ownerId}`);
+      assert.equal(mine.length, 4, "each attempt is still recorded");
+    });
+
     test("approve: the draft trip and the owner's membership exist, nothing is provisioned, and the page says which trip; reject: no trip; each is one owner audit row", async () => {
       const app = appWith();
       const s = await freshOwner(app, "dror");
@@ -837,7 +898,8 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
     });
     await away("feature_switch_settings", async () => expect500(await send(app, "POST", `/v1/owner/ops/trips/${t}/switches`, asSession(s), { switch: SWITCH, on: true }), "switch"));
     assert.deepEqual((await opsAudit(t)).map((r) => r.evidence.outcome), ["unavailable"], "the switch attempt reached its function and says it failed");
-    assert.equal((await opsAudit(req.requestId))[0]?.evidence.outcome, "unavailable");
+    assert.deepEqual(await opsAudit(req.requestId), [], "an id nobody could look up is not kept");
+    assert.ok((await opsAudit("unverified")).some((r) => r.action === "owner.ops.signup_decide" && r.actor_ref === `owner:${s.ownerId}` && r.evidence.outcome === "unavailable"));
     assert.equal((await requestRow(req.requestId)).state, "pending", "nothing was decided");
     assert.ok(logLines.some((l) => l.includes("owner.ops_failed") && l.includes("42P01")), "logged with the code");
     assert.ok(!logLines.some((l) => /signup_approval_requests|feature_switch_settings|trip_rollouts/.test(l)), "no statement or table name in the log");
