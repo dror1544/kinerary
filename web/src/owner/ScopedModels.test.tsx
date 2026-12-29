@@ -248,6 +248,10 @@ describe("the trip page", () => {
     renderAt(`/owner/trips/${TRIP}`);
     const interpret = await rowOf("Label of interpret");
     expect(interpret.getByText("This trip's own")).toBeInTheDocument();
+    // The list is long, so it is closed until asked for; its summary says whether anything here differs from the shared chains.
+    const fold = screen.getByText("2 functionalities, 1 with this trip's own chain").closest("details")!;
+    expect(fold.open).toBe(false);
+    expect(fold).toContainElement(screen.getByRole("heading", { name: "Label of extract_intake" }));
     expect((await rowOf("Label of extract_intake")).getByText("From the Models page")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Usage for this trip" })).toBeInTheDocument();
     expect(within(await screen.findByRole("table", { name: "Usage by functionality" })).getByText("relay.interpret")).toBeInTheDocument();

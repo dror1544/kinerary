@@ -142,6 +142,9 @@ describe("the sidecar's ledger and what it may report", () => {
       assert.equal(odd.event.tripId, undefined, "a report cannot name a trip");
       assert.equal(JSON.stringify(odd.event).includes("MARKER"), false);
     }
+    // The provider is one of the runners this product has: any other word, well shaped or not, is dropped and the call still counts.
+    for (const provider of ["claude", "codex", "openrouter", "hermes"]) { const r = parseReportedUsage({ ...base, provider }); assert.ok(r.ok && r.event.provider === provider, provider); }
+    for (const provider of ["constructor", "call-dana-0501234567", "anthropic", "Claude", "", 7, null]) { const r = parseReportedUsage({ ...base, provider }); assert.ok(r.ok && r.event.provider === null && r.event.inputTokens === 1, String(provider)); }
   });
 
   test("F1: every count is a whole number within its bound, or the report is refused whole (a token count is never clamped or rounded; a latency past its cap is clamped)", () => {

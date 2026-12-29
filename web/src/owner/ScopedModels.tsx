@@ -6,6 +6,7 @@ import {
   type BindingScopeKind, type BindingSource, type ChainEntry, type ScopedFunction, type ScopedView,
 } from "./models-api";
 import { ChainEditor, chainText, MessageLine, sameChain, tidy, type Message } from "./ModelsPage";
+import { plural } from "./words";
 
 /**
  * The chain per functionality for ONE trip or ONE account (docs/specs/sprint-10/x-owner-f3-scoped-bindings.md, "Pages"), shared by the
@@ -155,6 +156,13 @@ function ScopedRow({ scope, id, fn, view }: { scope: BindingScopeKind; id: strin
   );
 }
 
+/** "10 functionalities, all on the shared chains" or "10 functionalities, 2 with this trip's own chain": what the closed list holds. */
+function chainsSummary(functions: ReadonlyArray<{ own: unknown }>, scope: BindingScopeKind): string {
+  const own = functions.filter((fn) => fn.own).length;
+  const count = plural(functions.length, "functionality", "functionalities");
+  return own === 0 ? `${count}, all on the shared chains` : `${count}, ${own} with ${scope === "trip" ? "this trip's" : "this person's"} own chain`;
+}
+
 export function ScopedModels({ scope, id }: { scope: BindingScopeKind; id: string }) {
   const view = useScopedModels(scope, id);
   const data = view.data;
@@ -173,6 +181,9 @@ export function ScopedModels({ scope, id }: { scope: BindingScopeKind; id: strin
       {data ? (
         <>
           {data.retired ? <p className="notice" role="note">{scope === "trip" ? "This trip was retired." : "This account was deleted."} Chains it still has can be removed, and none can be added.</p> : null}
+          <details className="alerts-card ops-details">
+          <summary>{chainsSummary(data.functions, scope)}</summary>
+          <div className="alerts-body">
           <div className="models-list">
             {data.functions.filter((fn) => fn.editable || fn.own).map((fn) => <ScopedRow key={fn.task} scope={scope} id={id} fn={fn} view={data} />)}
           </div>
@@ -184,6 +195,8 @@ export function ScopedModels({ scope, id }: { scope: BindingScopeKind; id: strin
               </div>
             </>
           ) : null}
+          </div>
+          </details>
           {scope === "account" && data.trips && data.trips.length > 0 ? (
             <>
               <h3 className="models-companions-heading">Trips with a chain of their own</h3>
