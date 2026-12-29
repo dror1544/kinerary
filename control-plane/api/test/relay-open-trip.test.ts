@@ -123,7 +123,8 @@ describe("binding a group posts the Open trip message (#443)", { skip: SKIP }, (
       assert.equal(startappOf(decision), `https://t.me/Kinerary_bot?startapp=${fix.tripId}`);
       assert.equal(decision.openTrip?.replyMarkup.inline_keyboard[0]![0]!.text, "Open trip");
       // Only the trip id selects. No password, token or user id is anywhere in what is sent.
-      const sent = JSON.stringify(decision.openTrip);
+      // The trip id is random and may hold the organizer's digits by chance, so it is taken out first.
+      const sent = JSON.stringify(decision.openTrip).replaceAll(fix.tripId, "");
       assert.equal(sent.includes("seed-pw"), false);
       assert.equal(sent.includes("KIN-"), false);
       assert.equal(sent.includes(ORGANIZER), false);

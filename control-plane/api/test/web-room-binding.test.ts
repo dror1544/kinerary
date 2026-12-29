@@ -289,7 +289,7 @@ m.psql = lambda sql: (seen.append(sql), "0")[1]
 m.retire_in_db({"id": sys.argv[2], "slug": sys.argv[3], "orig": "web-room-trip"})
 print(json.dumps(seen[-1]))
 `;
-    const script = fileURLToPath(new URL("../../../scripts/teardown-trip.py", import.meta.url));
+    const script = fileURLToPath(new URL("../../../scripts/trip_teardown.py", import.meta.url));
     const run = spawnSync("python3", ["-I", "-B", "-c", program, script, trip, slug], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     await pool.query(JSON.parse(run.stdout) as string);

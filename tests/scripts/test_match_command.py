@@ -303,9 +303,12 @@ class Classify(unittest.TestCase):
 
     def test_the_scripts_refuse_a_shortened_execute(self):
         root = Path(__file__).resolve().parents[2] / "scripts"
-        for name in ("trip-route.py", "relay-rekey.py", "teardown-trip.py"):
+        # teardown-trip.py is now a few lines that call scripts/trip_teardown.py, which builds the parser: the check moves
+        # with it, and the command line itself must not grow a parser of its own that forgot the flag.
+        for name in ("trip-route.py", "relay-rekey.py", "trip_teardown.py"):
             text = (root / name).read_text()
             self.assertIn("allow_abbrev=False", text, name)
+        self.assertNotIn("ArgumentParser", (root / "teardown-trip.py").read_text())
 
     def test_showing_or_planning_a_route_or_a_rekey_is_read_only(self):
         for command in (
@@ -595,6 +598,69 @@ class DeployClass(unittest.TestCase):
                         "ssh h 'relay-rekey.py --execute'", "kinerary-deploy/trips/a/deploy.sh && teardown-trip.py --trip x --execute"):
             self.assertEqual("deploy", classify(command), command)
             self.assertEqual("asks", deploy_class(command), command)
+
+    def test_the_owners_deletion_request_command_asks_on_any_run(self):
+        # scripts/trip-teardown-host.py has no --execute: it is the execute, so every run of it is a deletion.
+        for command in ("scripts/trip-teardown-host.py", "python3 scripts/trip-teardown-host.py",
+                        "sudo -n /opt/x/scripts/trip-teardown-host.py", "echo '{}' | scripts/trip-teardown-host.py",
+                        "ssh h scripts/trip-teardown-host.py", "ssh h 'sudo -n scripts/trip-teardown-host.py'",
+                        "bash -c 'timeout 9 python3.12 scripts/trip-teardown-host.py'",
+                        "KINERARY_X=1 uv run scripts/trip-teardown-host.py",
+                        "kinerary-deploy/trips/a/deploy.sh && scripts/trip-teardown-host.py"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_reading_or_testing_the_deletion_request_command_is_not_a_run(self):
+        for command in ("cat scripts/trip-teardown-host.py", "grep -n x scripts/trip-teardown-host.py",
+                        "git add scripts/trip-teardown-host.py", "ls scripts | grep trip-teardown-host",
+                        "python3 -m unittest tests/scripts/test_trip_teardown_host.py",
+                        "python3 -m py_compile scripts/trip-teardown-host.py"):
+            self.assertEqual("none", classify(command), command)
+
+    def test_time_xargs_ssh_dash_dash_and_if_then_are_runs_of_the_deletion_request_command(self):
+        for command in ("time scripts/trip-teardown-host.py < r.json", "xargs scripts/trip-teardown-host.py < /dev/null",
+                        "xargs -I{} scripts/trip-teardown-host.py", "xargs -I {} scripts/trip-teardown-host.py",
+                        "echo r.json | xargs -n 1 scripts/trip-teardown-host.py",
+                        "ssh h -- sudo scripts/trip-teardown-host.py", "ssh h -- scripts/trip-teardown-host.py",
+                        "ssh -p 22 h -- 'sudo -n scripts/trip-teardown-host.py'",
+                        "if true; then scripts/trip-teardown-host.py; fi",
+                        "if scripts/trip-teardown-host.py; then echo ok; fi",
+                        "if [ -f r.json ]; then sudo scripts/trip-teardown-host.py < r.json; else echo no; fi"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_a_quoted_payload_behind_a_wrapper_is_still_a_run(self):
+        # The fix for the quote-before-the-path false positives must not lose these: the quote opens the payload of ssh,
+        # `sh -c`, `docker exec` or eval, and the wrapper before it (timeout, time, nohup, env, xargs, if/then, backticks,
+        # $( )) is not at the head of the line.
+        for command in ("timeout 30 ssh h 'sudo scripts/trip-teardown-host.py'", "time ssh h 'sudo scripts/trip-teardown-host.py'",
+                        "nohup ssh h 'sudo scripts/trip-teardown-host.py' &", "eval 'scripts/trip-teardown-host.py'",
+                        "eval \"sudo scripts/trip-teardown-host.py\"", "timeout 30 eval 'scripts/trip-teardown-host.py'",
+                        "env A=1 ssh h 'scripts/trip-teardown-host.py'", "xargs -I{} ssh h 'scripts/trip-teardown-host.py'",
+                        "if true; then ssh h 'scripts/trip-teardown-host.py'; fi",
+                        "`ssh h 'scripts/trip-teardown-host.py'`", "$(ssh h 'scripts/trip-teardown-host.py')",
+                        "timeout 30 sh -c 'scripts/trip-teardown-host.py'", "docker exec c sh -c 'scripts/trip-teardown-host.py'",
+                        "ssh -o X=y h 'sudo -u root scripts/trip-teardown-host.py'"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_a_quote_right_before_the_path_is_text_not_a_run(self):
+        # grep, rg and echo name the file inside quotes; so do a commit message, a PR body and python's open().
+        for command in ("echo 'scripts/trip-teardown-host.py is the forced command'",
+                        "echo \"scripts/trip-teardown-host.py asks again\"",
+                        "rg -n 'scripts/trip-teardown-host.py' docs", "grep -n \"scripts/trip-teardown-host.py\" docs/x.md",
+                        "grep -rn 'trip-teardown-host.py' docs scripts",
+                        "gh pr create --title 'x' --body 'scripts/trip-teardown-host.py asks again'",
+                        "python3 -c \"import ast;ast.parse(open('scripts/trip-teardown-host.py').read())\"",
+                        "time grep -n x scripts/trip-teardown-host.py", "xargs grep -l x scripts/trip-teardown-host.py",
+                        "if grep -q x scripts/trip-teardown-host.py; then echo yes; fi",
+                        "ssh h -- cat scripts/trip-teardown-host.py"):
+            self.assertEqual("none", classify(command), command)
+
+    def test_python_given_the_file_through_runpy_is_still_a_run(self):
+        # The one quote-before-the-path form that runs it, kept: it was caught before only because every quote counted.
+        command = "python3 -c \"import runpy;runpy.run_path('scripts/trip-teardown-host.py',run_name='__main__')\""
+        self.assertEqual("deploy", classify(command), command)
 
     def test_every_deploy_is_classified_as_before(self):
         for command in ("npm run feature -- set a on --all", "npm run feature -- set a on --all --live"):
