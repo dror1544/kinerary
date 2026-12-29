@@ -663,7 +663,11 @@ search (its pattern, its file filter, its directory) is passed to ripgrep, grep 
 find as a value and never read as one of their options; and `0009-requested-profile-must-apply`, under which a
 profile that was asked for and cannot be applied stops the start (exit 1, one stderr line) instead of running in the
 default home (its refusal line names the exception type, never its message), and each gateway logs
-`profile boundary: <state>` once at start (checked after a rollout, below). For `0007` to protect a
+`profile boundary: <state>` once at start (checked after a rollout, below). And `0010-profile-loaded-not-written`, under which a profile's file tools (`write_file`, `patch`,
+text-to-speech output, `skill_manage`) do not write what Hermes loads or runs from that profile (`hooks/`, `plugins/`,
+`scripts/`, `cron/`, `home/`, `lib/`, `SOUL.md` and the other instruction files, its control files; `write_file` and `patch` also not
+`skills/`), and the scheduled-job tool refuses a job that runs a `script`, a script `monitor`, `no_agent` or a `workdir` (a
+scheduled message still works); only in the `profile` state, so a gateway that is not started with `-p <name>` has none of it. For `0007` to protect a
 profile its gateway must be in the profile state, which it is when started as
 `hermes -p <name> gateway run` (the profile argument re-homes the process), and a
 relative path must resolve inside the profile, which needs `terminal.cwd:
