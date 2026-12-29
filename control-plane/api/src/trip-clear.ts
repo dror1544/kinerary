@@ -494,7 +494,7 @@ export type ClearPreviewResult =
  * function is the one that is actually race-free, and is what closes the
  * window this paragraph is about.
  */
-async function everProvisioned(db: pg.Pool | pg.PoolClient, tripId: string): Promise<boolean> {
+export async function everProvisioned(db: pg.Pool | pg.PoolClient, tripId: string): Promise<boolean> {
   const r = await db.query<{ ever: boolean }>(
     `SELECT (
        EXISTS (

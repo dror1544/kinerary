@@ -24,7 +24,16 @@ silent-downgrade shape this repository keeps paying for.
 
 THE RULE (owner decisions, 2026-10-20, final), in the order decide() applies it
 to a trip companion (the interviewer always runs; a retired trip, a `teardown`
-pin and the operator's `on`/`off` pin come first):
+pin and the operator's `on`/`off` pin come first, then DISPOSITION):
+
+  0. DISPOSITION. The trip is marked cancelled or postponed (`trips.disposition`,
+     docs/specs/sprint-10/x-trip-delete.md, AC-34). Stopped, and a CERTAIN stop:
+     not debounced and not held by the quiet window, because somebody decided it.
+     It comes after the operator's pins, so an operator who pins a marked trip on
+     gets it; and before everything below, so no current trip, warm window,
+     revival or conversation keeps a cancelled trip's companion running. Undoing
+     the mark (or a dated change of a postponed trip, which clears it) returns the
+     rules below.
 
   1. CURRENT_TRIP. The trip is the current trip of ANY of its organizers: an
      open private-chat binding of theirs points at it (the /switch target;
@@ -145,8 +154,11 @@ WAKE_OUTCOMES = ("lost_gateway_unavailable", "lost_companion_unreachable")
 
 REASONS = (
     "INTERVIEWER", "PIN_ON", "PIN_OFF", "TEARDOWN", "RETIRED",
-    "CURRENT_TRIP", "WARM", "UNDERWAY", "REVIVED", "QUIET_WINDOW", "ARCHIVED", "NOT_CURRENT",
+    "CURRENT_TRIP", "WARM", "UNDERWAY", "REVIVED", "QUIET_WINDOW", "ARCHIVED", "NOT_CURRENT", "DISPOSITION",
 )
+
+#: The marks `trips.disposition` may hold (its CHECK); anything else read from it is not a mark.
+DISPOSITIONS = frozenset({"cancelled", "postponed"})
 
 #: A reason that only HOLDS a running gateway: it never justifies starting one.
 HOLD_ONLY_REASONS = frozenset({"QUIET_WINDOW"})
@@ -164,6 +176,8 @@ class GatewayFacts:
     slug: str | None = None              # the trip's slug, for the bridge check before a start
     retired: bool = False
     pin: str | None = None               # 'on' | 'off' | 'teardown' | None - only a pin set FOR THIS TRIP
+    #: 'cancelled' | 'postponed' | None: the trip's mark (`trips.disposition`). Any other value is not a mark.
+    disposition: str | None = None
     start_date: date | None = None
     end_date: date | None = None
     #: Some organizer's open private-chat binding points at THIS trip.
@@ -215,6 +229,9 @@ def decide(facts: GatewayFacts, now: datetime, policy: Policy = DEFAULT_POLICY) 
         return Decision("running", "PIN_ON")
     if facts.pin == "off":
         return Decision("stopped", "PIN_OFF")
+    # A mark somebody set, and not undone: a certain stop. Only the two known marks count: an unknown value is no mark, so the rules below decide.
+    if facts.disposition in DISPOSITIONS:
+        return Decision("stopped", "DISPOSITION")
 
     today = now.astimezone(timezone.utc).date()
     past_grace = facts.end_date is not None and today > facts.end_date + timedelta(days=policy.grace_days)
@@ -240,7 +257,7 @@ def decide(facts: GatewayFacts, now: datetime, policy: Policy = DEFAULT_POLICY) 
 _RUN_RANK = {r: i for i, r in enumerate(
     ("INTERVIEWER", "PIN_ON", "CURRENT_TRIP", "UNDERWAY", "WARM", "REVIVED", "QUIET_WINDOW"))}
 #: Which stop reason to report when every trip says stop (live trips first).
-_STOP_RANK = {r: i for i, r in enumerate(("TEARDOWN", "PIN_OFF", "ARCHIVED", "NOT_CURRENT", "RETIRED"))}
+_STOP_RANK = {r: i for i, r in enumerate(("TEARDOWN", "PIN_OFF", "DISPOSITION", "ARCHIVED", "NOT_CURRENT", "RETIRED"))}
 
 
 @dataclass(frozen=True)
@@ -518,6 +535,8 @@ SELECT p.profile, t.id AS trip_id, t.slug,
           SELECT 1 FROM control_plane.telegram_chat_bindings d
            WHERE d.trip_id = t.id AND d.closed_reason = 'trip_destroyed')) AS retired,
        t.start_date::text AS start_date, t.end_date::text AS end_date,
+       -- Read through to_jsonb so a database from before the column reads NULL (no mark) instead of failing the whole sweep.
+       to_jsonb(t)->>'disposition' AS disposition,
        t.plan_snapshot #>> '{meta,departure}' AS departure,
        t.plan_snapshot #>> '{meta,returnDate}' AS return_date,
        (EXISTS (SELECT 1 FROM org o JOIN dm ON dm.digest = o.digest AND dm.closed_at IS NULL AND dm.trip_id = t.id
@@ -562,7 +581,7 @@ def load_facts(conn: Any, now: datetime, interviewer_profile: str = INTERVIEWER_
             continue  # a trip row naming the interviewer's profile must not demote it
         out.append(GatewayFacts(
             profile=row["profile"], kind="companion", trip_id=row["trip_id"], slug=row["slug"],
-            retired=bool(row["retired"]), pin=row["pin"],
+            retired=bool(row["retired"]), pin=row["pin"], disposition=row["disposition"],
             start_date=parse_date(row["departure"]) or parse_date(row["start_date"]),
             end_date=parse_date(row["return_date"]) or parse_date(row["end_date"]),
             is_current=bool(row["is_current"]), warm_at=row["warm_at"],

@@ -237,7 +237,7 @@ describe("the trip page", () => {
     expect(link).toHaveAttribute("href", `/owner/trips/${TRIP}`);
     fireEvent.click(link);
     expect(await screen.findByRole("heading", { name: "alsace-2026" })).toBeInTheDocument();
-    expect(await screen.findByText(/State: active/)).toBeInTheDocument();
+    expect(await screen.findByText(/State: Active/)).toBeInTheDocument();
   });
 
   it("shows the Models section with the trip's own sources, and Usage by functionality for this trip", async () => {

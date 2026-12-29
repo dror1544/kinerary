@@ -144,6 +144,10 @@ if [ -n "${TESTS// /}" ]; then
       $VENV/bin/python -m pip --version >/dev/null 2>&1 || $VENV/bin/python -m ensurepip
       $VENV/bin/python -m pip install -q pytest pytest-asyncio
     fi || { echo "build-hermes-image: could not install pytest into the built image (see the installer output above)" >&2; exit 97; }
+    # The image sets HERMES_WRITE_SAFE_ROOT=/opt/data, a real write guard for the running gateway. The fork tests write
+    # under the pytest /tmp dirs and expect stock behaviour, so with it set test_file_tools.py fails a write that is
+    # correct (2026-12-26, found when 0005 made the whole file run). Unset for the test run only; the image keeps it.
+    unset HERMES_WRITE_SAFE_ROOT
     $VENV/bin/python -m pytest '"$TESTS"' -q -p no:cacheprovider'
   docker run --rm --entrypoint sh -v "$BUILD_DIR:/src" -w /src -e PYTHONDONTWRITEBYTECODE=1 "$TAG" -lc "$install_and_test" \
     || { rc=$?

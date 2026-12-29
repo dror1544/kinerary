@@ -74,7 +74,15 @@ cancelled or postponed trips."
 **Owner, 2026-12-24, on the container after Keep memories:** "No, the trip container should go down."
 
 **Owner, 2026-12-24, on who:** "yes, only the owner can delete or zip". That holds for every trip, cancelled and
-postponed ones included. A co-organizer may mark a trip cancelled or postponed, but may not delete or zip it.
+postponed ones included.
+
+**Owner, 2026-12-26, on who may mark a trip cancelled or postponed:** "yes, only the owner can mark it". One person
+decides, because the mark stops the companion for everyone. This replaces the earlier rule that a co-organizer could.
+
+**Owner, 2026-12-26, on marking a trip that is running now:** the owner must confirm first ("Yes" to that question),
+because the companion stops for people who are travelling. The dashboard says so and asks; the server refuses the mark
+(409 `TRIP_RUNNING_CONFIRM_REQUIRED`) until the request carries `confirmRunning: true`. No typed word is needed. A trip
+that has not started or has ended, a draft, and undoing or changing a mark ask nothing.
 
 **Owner, 2026-12-25, on the grace window:** "yes, keep it 7 days". After Remove everything, or after Delete the
 archive, the data is kept 7 days and then purged for good. `purge_after` is the request's close time plus 7 days. The
@@ -109,7 +117,8 @@ Read together:
 - **Built**: the trip was ever provisioned, by `trip-clear.ts`'s `everProvisioned` predicate (its four signals,
   over-inclusive on purpose). Not built means no site, no companion and no bound chat exist or ever existed.
 - **Running now**: today, in the trip's own time zone, is on or between its start and end dates. These are the
-  dates the reconciler's UNDERWAY rule reads. The server decides; the browser only shows what the server said.
+  dates the reconciler's UNDERWAY rule reads. The server decides; the browser only shows what the server said. A trip
+  with no return date yet counts as running from its start date on, so it asks for the safe word.
 - **Delete draft**: what a trip that is not built gets. **Keep memories** and **Remove everything**: the two choices
   a built trip gets.
 
@@ -361,8 +370,8 @@ delete or zip"):
 - **Keep memories**: the archive above, downloadable as a zip at any time, readable through the owner's memory. It is
   #477's "zip, then tear the site down", with the zip streamed from the archive rather than stored a second time.
 - **Remove everything**: as above, with the same grace window and purge.
-- **Only the owner** may do either, as for every trip. A co-organizer may mark the trip cancelled or postponed and undo
-  the mark, and gets no delete or zip control.
+- **Only the owner** may do either, as for every trip. Only the owner may mark the trip cancelled or postponed or undo
+  the mark (2026-12-26). A co-organizer gets no mark, delete or zip control.
 - No safe word: a cancelled or postponed trip is not running now. If its dates say it is, the running-now rule
   applies anyway.
 
@@ -484,9 +493,13 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
 
 ### Never racing a build (the reason #390 was split out)
 
-- The request route locks the trip's jobs, then `trips` last (the codebase's lock order, `trip-clear.ts`, LOCK
-  ORDER). If any provision job is not terminal (`queued`, `leased`, `running`, `waiting_for_user_action`), it
-  refuses with `TRIP_BUSY`. Otherwise it sets `trips.deletion_requested_at` in the same transaction.
+- The request route locks `trips` only, waits at most half a second for it, and reads the trip's jobs before and under
+  that lock. If any provision job is not terminal (`queued`, `leased`, `running`, `waiting_for_user_action`), or the row
+  is held by somebody else, it refuses with `TRIP_BUSY`. Otherwise it sets `trips.deletion_requested_at` in the same
+  transaction. (It does not lock the jobs first: on a first build the worker holds `trips` for the whole deploy and then
+  wants its job row, so that order deadlocked and the finished build lost. Found in review, 2026-12-27.)
+- An intake correction no longer cancels a job a worker is running. Cancelling the row did not stop the worker, so the
+  trip looked idle while it was still being deployed. The correction waits until the build is over.
 - From then on nothing starts building the trip. `generatePlan`, `retryProvision` and `issueApproval` refuse a trip
   with the mark, under their own `trips` lock. The worker's `_claim` adds `t.deletion_requested_at IS NULL` to the
   `FOR UPDATE OF j, pa, t` it already takes.
@@ -515,8 +528,7 @@ is singular and gender-neutral: infinitives and impersonal forms, never slash fo
    checks them again.
 4. After the request: Keep memories shows the trip under Archive, with **Download as zip**, **Delete the archive**,
    and (from S7) **Bring back**. Remove everything shows "Being removed" with the purge date.
-5. **Mark as cancelled / postponed** sits in Edit trip for any organizer-side member. The delete section stays the
-   owner's only.
+5. **Mark as cancelled / postponed** sits in Edit trip, for the owner only, like the delete section.
 
 | Key | English | עברית |
 |---|---|---|
@@ -671,7 +683,8 @@ The owner's memory
   names the trip each one came from.
 
 Cancelled and postponed
-- AC-34 The owner or a co-organizer can mark a trip cancelled or postponed and undo it. A member cannot. A dated change
+- AC-34 Only the owner can mark a trip cancelled or postponed and undo it. A co-organizer or a member cannot. For a
+  built trip running now, setting the mark needs `confirmRunning: true`, or the answer is 409 and nothing changes. A dated change
   of a postponed trip clears the mark. The mark stops the companion (`DISPOSITION`) on the next sweep.
 - AC-35 A trip marked cancelled or postponed is offered Keep memories (with its zip) and Remove everything, to its
   owner only, with the same full-session and typed-name rules. Given a co-organizer, then no delete or zip control is
@@ -730,10 +743,12 @@ shape; a code-only rollback leaves them unread`:
 **Routes** (portal, each with a `PORTAL_SCOPE_POLICY` row of `account`, each `requireMutation` except the reads):
 - `GET /v1/trips/:id/deletion`: the preview (which choice, running now, counts).
 - `POST /v1/trips/:id/archive` `{ name, safeWord? }`, `POST /v1/trips/:id/restore`.
-- `POST /v1/trips/:id/remove` `{ name, safeWord? }`: remove-all, or delete draft for a trip that is not built.
+- `POST /v1/trips/:id/remove` `{ name, safeWord? }`: remove-all, or delete draft for a trip that is not built. Answers
+  202 `{ id, requestId, choice, state: "requested" }`; 400 `NAME_MISMATCH`, `SAFE_WORD_MISMATCH` or `INVALID_REQUEST`;
+  409 `TRIP_BUSY` or `DELETION_REQUESTED`.
 - `GET /v1/trips/:id/export`: the zip of an archived trip, streamed.
 - `GET /v1/trips` gains `archived: true` rows for the owner, and a `removing` state with the purge date.
-- `PUT /v1/trips/:id/disposition` `{ disposition: "cancelled" | "postponed" | null }`, any organizer-side member.
+- `PUT /v1/trips/:id/disposition` `{ disposition: "cancelled" | "postponed" | null, confirmRunning? }`, the owner only.
 - `DELETE /v1/trips/:id/archive` `{ name }`: delete the archive (to the purge).
 - `GET /v1/memory/...` as in "The owner's memory", each a `GET` with policy `account`.
 - `/mcp/memory` (OAuth, scope `memory:read`), and its authorize page behind a full session.
