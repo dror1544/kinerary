@@ -676,8 +676,8 @@ a `../../SOUL.md` is refused, and the same calls without the key are refused (th
 
 What the templates do NOT do: a profile that already has a top-level `terminal:` block keeps it (the installer's
 `merge_overlay` fills gaps and never replaces a block), and an existing profile is not re-rendered by a release. For those,
-once per profile: `hermes -p <name> config set terminal.cwd '${HERMES_HOME}'` (single quotes, so the shell leaves it to
-Hermes), then restart that gateway. An interviewer installed with `--workspace` (its INSTALL.md) is given that folder as
+`control-plane/deployment/vm-profile-boundary-rollout.py` sets it, one profile at a time (docs/control-plane-vm-deployment.md,
+"Turn the boundary's working directory on"). An interviewer installed with `--workspace` (its INSTALL.md) is given that folder as
 `terminal.cwd` by the installer's own `config set`, which runs after the overlay is copied and wins; if that folder sits
 under the Hermes root but outside the profile, this patch refuses a relative path into it.
 

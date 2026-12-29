@@ -105,6 +105,14 @@ DRIVER = textwrap.dedent('''
         seen["patch"] = {"error": p.get("error")}
         up = call(file_tools.read_file_tool, "../../SOUL.md")
         seen["parent_read"] = {"content": up.get("content"), "error": up.get("error")}
+        # paths written as the data directory would spell them: another profile's file, the whole root, this profile's own
+        # file, and a new hook (which Hermes runs) in whatever directory a relative path starts from
+        other = call(file_tools.read_file_tool, "profiles/routed/references/x.md")
+        whole = call(file_tools.search_tool, pattern="OTHER-REFERENCE", path=".")
+        into = call(file_tools.write_file_tool, "profiles/routed/references/planted.md", "PLANTED")
+        own = call(file_tools.read_file_tool, f"profiles/{home.name}/references/x.md")
+        hook = call(file_tools.write_file_tool, "hooks/planted.py", "PLANTED")
+        seen["window"] = {"other": other, "whole": whole, "into": into, "own": own, "hook": hook}
         # a routed turn: the terminal policy a multiplexed gateway builds for ANOTHER profile from its raw config.yaml
         from tools.terminal_scope import build_profile_terminal_scope
         routed = Path(os.environ["DRIVER_ROOT"]) / "profiles" / "routed"
@@ -189,6 +197,7 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         cls.runs["no terminal key, started with -p"] = cls.start("nokey", cls.patched, "alsace", "", ["-p", "alsace"])
         cls.runs["no profile argument"] = cls.start("noarg", cls.patched, "alsace", cls.companion_block, [])
         cls.runs["stock, companion, started with -p"] = cls.start("stock", cls.stock, "alsace", cls.companion_block, ["-p", "alsace"])
+        cls.runs["stock, no terminal key, started with -p"] = cls.start("stock-nokey", cls.stock, "alsace", "", ["-p", "alsace"])
         cls.after = (listing(HERMES_ROOT), git("status", "--porcelain"), git("rev-parse", "HEAD"))
 
     @classmethod
@@ -203,6 +212,8 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         (home / "config.yaml").write_text("model:\n  default: probe-model\n  provider: anthropic\n" + terminal_yaml)
         routed = root / "profiles" / "routed"
         routed.mkdir(parents=True)
+        (routed / "references").mkdir()
+        (routed / "references" / "x.md").write_text("OTHER-REFERENCE of another trip\n")
         (routed / "config.yaml").write_text("model:\n  default: probe-model\n" + terminal_yaml)
         (root / "SOUL.md").write_text("ROOT-SOUL belongs to no profile\n")
         driver = base / "driver.py"
@@ -225,7 +236,10 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
                 out[key] = os.path.realpath(out[key]) if not out[key].startswith("${") else out[key]
         out["after"] = {"written": (home / "references" / "written.md").exists(),
                         "reference": (home / "references" / "x.md").read_text(),
-                        "root_written": (root / "references").exists()}
+                        "root_written": (root / "references").exists(),
+                        "planted_in_the_other": (routed / "references" / "planted.md").exists(),
+                        "hook_in_the_profile": (home / "hooks" / "planted.py").exists(),
+                        "hook_in_the_root": (root / "hooks" / "planted.py").exists()}
         return out
 
     @classmethod
@@ -273,6 +287,24 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         self.assertIsNone(run["read"]["content"])
         self.assertTrue(run["read"]["error"], "the control read a relative path with no working directory set")
         self.assertFalse(run["after"]["written"], "the control wrote inside the profile: the key is not what made it work")
+
+    def test_between_the_new_image_and_the_key_a_relative_path_never_reaches_another_profile(self) -> None:
+        """The window of a rollout: patched image, key not set yet, so relative paths start at the root of every profile."""
+        run = self.runs["no terminal key, started with -p"]
+        self.assertEqual(run["state"], "profile")
+        self.assertNotIn("OTHER-REFERENCE", json.dumps(run["window"]["other"]) + json.dumps(run["window"]["whole"].get("matches")))
+        for asked in ("other", "whole", "into", "hook"):
+            self.assertTrue(run["window"][asked].get("error"), f"{asked}: {run['window'][asked]}")
+        self.assertFalse(run["after"]["planted_in_the_other"] or run["after"]["hook_in_the_root"])
+        self.assertIn("OWN-REFERENCE", run["window"]["own"].get("content") or "", "its own file, spelled from the root, still opens")
+        stock = self.runs["stock, no terminal key, started with -p"]["window"]["other"]
+        self.assertIn("OTHER-REFERENCE", stock.get("content") or "", "the control: without the patches it does open the other trip's file")
+
+    def test_the_key_on_an_image_without_the_patches_puts_a_relative_hook_in_the_profile(self) -> None:
+        """Why going back to an older image undoes the key first: there a relative write lands in what Hermes runs."""
+        self.assertTrue(self.runs["stock, companion, started with -p"]["after"]["hook_in_the_profile"])
+        self.assertFalse(self.runs["stock, no terminal key, started with -p"]["after"]["hook_in_the_profile"])
+        self.assertFalse(self.runs["companion, started with -p"]["after"]["hook_in_the_profile"], "0010 refuses it")
 
     # --- 3. a routed turn ---------------------------------------------------------------------------------------------
     def test_a_routed_turn_gets_the_routed_profiles_own_home_not_the_literal_reference(self) -> None:
