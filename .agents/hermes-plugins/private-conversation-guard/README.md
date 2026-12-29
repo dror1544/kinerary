@@ -271,15 +271,25 @@ starts the gateway, `check_plugin_armed` (`scripts/companion-install-host.sh`) r
 written since that start (never an earlier line) for that line with the version of the copy it installed, and waits as long as
 `check_ignored_config` does (`KINERARY_GATEWAY_LOG_WAIT`, 20 s). A gateway that started and did not log it gets
 `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed` before the verdict line (the verdict itself is unchanged, as for the other
-warnings); a gateway that was not started, or that wrote no startup line, is "unverified" on stderr, as `session_reset` is. A
-plugin the installer refused (a digest that differs from `PIN`) has its own warning and is not reported twice. The re-render
+warnings); a gateway that was not started is "unverified" on stderr, as `session_reset` is (the installer has already said NOT
+RUNNING), and one that started and wrote no startup line is that note AND `WARN PRIVATE_GUARD_INACTIVE <profile> no_startup_log`.
+A plugin the installer refused or could not install (a digest that differs from `PIN`, no vendored copy, a link in the way, a copy
+or an enable that failed, Hermes not listing it) has its own warning, `PRIVATE_GUARD_INACTIVE <profile> <reason>` (before 1.3.2's
+follow-up these said `SESSION_RESET_INACTIVE`, the other plugin's code), and is not reported twice. The re-render
 a rollout does (`companion_profile_rerender`) starts no gateway and so checks nothing; the prompt refresh that follows it
 restarts the gateway, and (since 1.3.1) `scripts/companion-refresh-prompts.sh` looks at that start: after the restart it reads
-`agent.log` from the restart on (a line position taken just before the restart, not a clock) for the same whole line, with the version this checkout vendors, and waits as long as it waits
+`agent.log` from the restart on (a byte position taken just before the restart, not a clock; a line count would start on an old
+last line that has no line ending) for the same whole line, with the version this checkout vendors, and waits as long as it waits
 for the tools (`--registration-wait`). A line that does not come **fails** the refresh (exit 7, `PRIVATE_GUARD_INACTIVE <profile>
 not_armed` on stderr), where the installer warns: a rollout shows its caller only the last stdout line of a run that succeeded,
 so a warning would end green with no guard running. By then the gateway has been restarted and the prompts cleared, and the
-message says so. It is not asked for when the template's plugin list does not name the plugin.
+message says so. It is not asked for when the template's plugin list does not name the plugin, and the verdict then says
+`guard=not-checked` (it says `guard=<version>` when the line was read): a rollout (`scripts/trip-rollout.py`) fails the step
+unless the verdict names a version, so a missing or damaged list, or an older refresh script that prints no `guard=`, cannot end
+a rollout as done. A log whose size cannot be read stops the refresh before the restart (exit 9), and an unreadable vendored
+version stops it before anything is touched (exit 8). The installer says `PRIVATE_GUARD_INACTIVE <profile> not_listed` for a
+list that is empty or does not name the guard, `plugin_name_invalid` for a damaged line that carries its name, and `pin_missing`
+for a vendored copy without a `PIN`.
 
 ## Limits, said plainly
 

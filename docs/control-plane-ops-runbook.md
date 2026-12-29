@@ -50,6 +50,26 @@ this order, per trip:
    scripts such as the KML export). A live conversation keeps the system prompt Hermes
    saved on its first turn, so new instructions reach a family group only after
    `scripts/companion-refresh-prompts.sh <profile>` clears it and restarts the gateway.
+   Run the refresh from the same checkout as the install: it checks that the gateway armed
+   the private-conversation guard of the version that checkout vendors, so a refresh from an
+   older or newer checkout reports `not_armed` (exit 7) for a guard that is running. Exit 7
+   means the gateway restarted and the guard is **not confirmed running with this checkout's
+   version**; exit 5, that a bridge tool is missing; exit 8, that this checkout's guard has no
+   readable version (nothing was touched); exit 9, that the log's size could not be read (the
+   prompts were cleared, the gateway was not restarted). The verdict names the guard:
+   `REFRESHED <profile> prompts=N tools=N guard=<version>`, or `guard=not-checked` when this
+   checkout's plugin list does not name it. **Private conversations (`web_chat_private`) go on
+   for a trip only after a refresh of its companion ended `REFRESHED ... guard=<version>`**
+   (a rollout refuses anything else), never on a successful install alone: an install ends
+   `INSTALLED`, or `ALREADY_PRESENT` over an existing profile, with a
+   `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take. A rollout whose steps leave
+   out the companion (`site,bridge` only) does not look at the guard at all. `trip-rollout.py`
+   and `companion-refresh-prompts.sh` are updated together: the rollout reads the `guard=` the
+   refresh prints, and refuses a verdict without it.
+   **Before each release**, on a machine with Hermes installed, run
+   `python3 -m unittest tests/scripts/test_private_guard_real_gateway.py`: it starts real
+   gateways and is the only test that shows the check passes on a real one. CI skips it
+   (no Hermes there).
 
 Each of the following is its own step, in whatever order suits, and none is implied by
 the three above:

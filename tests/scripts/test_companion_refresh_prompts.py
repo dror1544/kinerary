@@ -229,7 +229,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         before = self.rows()
         result = self.run_script(PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped", result.stdout.strip())
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped guard={guard_version()}", result.stdout.strip())
         after = self.rows()
         self.assertEqual(before["messages"], after["messages"], "history is untouched")
         self.assertEqual([("ended", "last month", "an ended conversation", "h3", 1.0)],
@@ -378,7 +378,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.gateway_says(registration("trip-mcp", TOOLS))
         result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "20", PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3", result.stdout.strip(),
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3 guard={guard_version()}", result.stdout.strip(),
                          "three declared: the call on one line, the wrapped call, and registerTool; the commented-out one is not")
 
     def test_a_tool_the_gateway_did_not_register_fails_the_refresh_and_is_named(self) -> None:
@@ -433,8 +433,8 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.gateway_says(registration("trip-mcp", declared))
         result = self.run_script("--expect-tools-from", str(REAL_BRIDGE), "--registration-wait", "20", PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertRegex(result.stdout.strip(), rf"tools=\d+$")
-        self.assertGreaterEqual(int(result.stdout.strip().rsplit("=", 1)[1]), len(set(declared)))
+        self.assertRegex(result.stdout.strip(), rf"tools=\d+ guard=[0-9.]+$")
+        self.assertGreaterEqual(int(re.search(r"tools=(\d+)", result.stdout).group(1)), len(set(declared)))
         # and a gateway that lost any one of them is caught
         for victim in (declared[0], declared[-1]):
             self.setUp()
@@ -448,7 +448,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.gateway_says(registration("trip-mcp", TOOLS))
         result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "20", PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3", result.stdout.strip())
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3 guard={guard_version()}", result.stdout.strip())
         self.assertIn("hermes -p tripcompanion gateway start", self.calls.read_text())
         self.gateway_says(registration("trip-mcp", ["get_config"]))
         missed = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "2", PROFILE)
@@ -473,7 +473,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
                 getattr(self, platform)()
                 result = self.run_script(PROFILE)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped", result.stdout.strip(),
+                self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped guard={guard_version()}", result.stdout.strip(),
                                  "the line trip-rollout.py matches is exactly what it was")
                 self.assertIn(f"hermes-private-conversation-guard v{guard_version()} armed for {PROFILE}", result.stderr)
 
@@ -481,7 +481,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.gateway_says(registration("trip-mcp", TOOLS))
         result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "20", PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3", result.stdout.strip())
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3 guard={guard_version()}", result.stdout.strip())
 
     def test_a_gateway_that_never_logged_it_fails_the_run_and_says_the_installers_words(self) -> None:
         """Exit 7 is a failure, not a warning: a rollout prints only the last line of stdout of a run that succeeded, so a warning
@@ -521,6 +521,16 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.guard_says()
         self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
 
+    def test_an_old_armed_line_that_is_the_last_line_with_no_line_ending_is_not_evidence(self) -> None:
+        # `wc -l` does not count a last line without a line ending, so a mark made by counting lines started ON it (review of
+        # 1.3.2, limit A). The mark is a byte count now, as the installer's is.
+        for platform in ("mac", "linux"):
+            with self.subTest(platform=platform):
+                getattr(self, platform)()
+                self.log.write_text("earlier\n" + armed_line(guard_version()))   # no line ending: the gateway stopped mid-write
+                self.guard_says()
+                self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
     def test_only_the_plugins_whole_line_in_agent_log_counts(self) -> None:
         good = armed_line(guard_version())
         # gateway.log is not what is read: a real gateway has not opened it when the plugin loads, so a line there alone is no line
@@ -557,12 +567,71 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "2", PROFILE)
         self.assertEqual(5, result.returncode)
 
+    def test_a_plugin_list_that_is_missing_or_damaged_says_the_guard_was_not_checked(self) -> None:
+        # The verdict carries the guard's state, so a caller can refuse a run that did not check it (review of #964, H1).
+        listed = (REPO / GUARD_LIST).read_text()
+        for label, body in (("missing", None), ("windows line endings", listed.replace("\n", "\r\n")),
+                            ("trailing space", listed.replace("hermes-private-conversation-guard", "hermes-private-conversation-guard "))):
+            with self.subTest(case=label):
+                path = self.repo / GUARD_LIST
+                if body is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(body)
+                result = self.run_script(PROFILE)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertRegex(result.stdout.strip(), rf"^REFRESHED {PROFILE} prompts=[0-9]+ tools=skipped guard=not-checked$")
+
+    def docker_size_fails(self, after_restart: bool) -> None:
+        """`docker exec` of the size question exits 1, as the client does for "no such container" or "no daemon": at the mark, or
+        only once the gateway was restarted."""
+        docker = (self.bin / "docker").read_text()
+        started = self.fake / "started"
+        hook = (f'if cmd[0] in ("sh", "test", "wc") and any("agent.log" in a for a in cmd) and ({after_restart!r} is False or os.path.exists({str(started)!r})):\n    sys.exit(1)\n'
+                'if cmd[0] == "hermes":')
+        docker = docker.replace('if cmd[0] == "hermes":', hook, 1)
+        docker = docker.replace('    if "start" in cmd:\n', f'    if "start" in cmd:\n        open({str(started)!r}, "w").close()\n', 1)
+        (self.bin / "docker").write_text(docker)
+
+    def test_a_log_size_the_container_cannot_read_stops_the_run_before_the_restart(self) -> None:
+        # A failed size reading is not "empty": read as 0, the whole old log would be new and an old armed line would pass (review of
+        # #964, H3). The docker client exits 1 for a missing container or daemon too, so only the container's own word counts.
+        self.linux()
+        with self.log.open("a") as fh:
+            fh.write(armed_line(guard_version()) + "\n")
+        self.docker_size_fails(after_restart=False)
+        self.guard_says()
+        result = self.run_script("--registration-wait", "2", PROFILE)
+        self.assertEqual(9, result.returncode, result.stdout + result.stderr)
+        self.assertIn("could not read the size", result.stderr)
+        self.assertIn("NOT restarted", result.stderr)
+        self.assertNotIn("REFRESHED", result.stdout)
+        self.assertNotIn("gateway start", self.calls.read_text(), "the gateway was not restarted")
+
+    def test_a_log_size_that_fails_after_the_restart_is_not_evidence_either(self) -> None:
+        self.linux()
+        with self.log.open("a") as fh:
+            fh.write(armed_line(guard_version()) + "\n")   # an old line: only a reading from the mark could make it count
+        self.docker_size_fails(after_restart=True)
+        self.guard_says()
+        result = self.run_script("--registration-wait", "2", PROFILE)
+        self.assertEqual(7, result.returncode, result.stdout + result.stderr)
+        self.assertIn(self.NOT_ARMED, result.stderr)
+        self.assertNotIn("REFRESHED", result.stdout)
+
+    def test_a_log_the_container_confirms_is_missing_is_read_from_its_start(self) -> None:
+        self.linux()
+        self.log.unlink()
+        result = self.run_script(PROFILE)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped guard={guard_version()}", result.stdout.strip())
+
     def test_a_template_that_does_not_list_the_guard_is_not_asked_for_it(self) -> None:
         (self.repo / GUARD_LIST).write_text("# no plugins\nhermes-session-reset-policy\n")
         self.guard_says()
         result = self.run_script(PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped", result.stdout.strip())
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped guard=not-checked", result.stdout.strip())
 
     def test_a_vendored_version_that_cannot_be_read_stops_the_run_before_anything_is_touched(self) -> None:
         before = self.rows()
@@ -572,12 +641,12 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
                 (self.repo / GUARD_DIR / "plugin.yaml").write_text(manifest)
                 for args in ((), ("--dry-run",)):
                     result = self.run_script(*args, PROFILE)
-                    self.assertEqual(7, result.returncode, result.stderr)
+                    self.assertEqual(8, result.returncode, result.stderr)
                     self.assertIn(f"PRIVATE_GUARD_INACTIVE {PROFILE} version_unreadable", result.stderr)
                     self.assertEqual(before, self.rows(), "the prompts are still there")
                     self.assertFalse(self.restarted())
         shutil.rmtree(self.repo / ".agents")
-        self.assertEqual(7, self.run_script(PROFILE).returncode, "a checkout with no vendored copy at all")
+        self.assertEqual(8, self.run_script(PROFILE).returncode, "a checkout with no vendored copy at all")
 
     def test_dry_run_with_a_readable_guard_changes_nothing_and_prints_what_it_did(self) -> None:
         result = self.run_script("--dry-run", PROFILE)

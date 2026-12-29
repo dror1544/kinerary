@@ -175,8 +175,14 @@ class Sandbox(unittest.TestCase):
         full = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
                 "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "none.json"),
                 "KINERARY_GATEWAY_LOG_WAIT": "2", **env}
-        return subprocess.run(["bash", str(self.script)], input=json.dumps(request or self.handoff),
+        done = subprocess.run(["bash", str(self.script)], input=json.dumps(request or self.handoff),
                               capture_output=True, text=True, env=full, timeout=120)
+        if self.LIST_OMITS_THE_GUARD:
+            # This file's list names the session-reset plugin alone (above), so the installer rightly says the guard is not listed.
+            # That one line is the guard's, and is tested where the guard is (test_private_conversation_guard.py); here it is set aside.
+            lines = done.stdout.splitlines(keepends=True)
+            done.stdout = "".join(ln for ln in lines if ln.strip() != f"WARN PRIVATE_GUARD_INACTIVE {NAME} not_listed")
+        return done
 
     def existing_profile(self, name: str = NAME, declares_reset: bool = True) -> Path:
         p = self.home / ".hermes/profiles" / name
@@ -203,6 +209,8 @@ class Sandbox(unittest.TestCase):
     def calls(self) -> list[str]:
         f = self.home / "fake/calls.log"
         return f.read_text().splitlines() if f.exists() else []
+
+    LIST_OMITS_THE_GUARD = True
 
     def stdout_lines(self, result: subprocess.CompletedProcess) -> list[str]:
         return [ln for ln in result.stdout.splitlines() if ln.strip()]

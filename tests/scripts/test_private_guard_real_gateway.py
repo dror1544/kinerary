@@ -69,10 +69,13 @@ def spawn():
     open(conf["pids"], "a").write(str(p.pid) + "\\n")
     return p.pid
 def gone(pgid):
+    # On macOS, for a few milliseconds after a process dies, asking about its group answers PermissionError: not gone yet, ask again.
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        return False
     return False
 args = sys.argv[1:]
 if args == ["--spawn"]:
@@ -81,7 +84,10 @@ open(conf["calls"], "a").write("launchctl " + " ".join(args) + "\\n")
 if args != ["kickstart", "-k", "gui/%d/ai.hermes.gateway-%s" % (os.getuid(), conf["profile"])]:
     sys.exit(64)
 old = int(open(conf["pidfile"]).read())
-os.killpg(old, signal.SIGTERM)
+try:
+    os.killpg(old, signal.SIGTERM)
+except (ProcessLookupError, PermissionError):
+    pass    # already gone, or in the moment after it died (macOS): the wait below decides
 deadline = time.time() + 60
 while not gone(old) and time.time() < deadline:
     time.sleep(0.2)
@@ -219,7 +225,7 @@ class TheArmedCheckAgainstARealGateway(unittest.TestCase):
         self.assertEqual(calls, [f"launchctl kickstart -k gui/{os.getuid()}/ai.hermes.gateway-{self.profile}"],
                          "the restart went through the stand-in, once, with the call the script makes on the Mac")
         second = self.current_pid()
-        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, second, result.stdout + result.stderr)
         self.assertFalse(self.alive(first), "the restart stopped the first gateway")
         return result, second, agent_mark, gateway_mark
 
