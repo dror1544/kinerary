@@ -3,8 +3,10 @@
  *
  * `resolveIdentity(db, tripId, channel, senderKey)` answers "which traveller is this sender on this trip, and when were they last seen"
  * from `control_plane.trip_identities` (migration 20261216100000), for Telegram, WhatsApp and the web chat alike. It is a PURE READ: it
- * writes nothing. No consumer reads its answer (PR 3: it is called only through `shadowCompare`, by the dual-read wrapper in `shadow.ts`,
- * which logs the difference and returns the OLD answer), so with every trip's `single_identity` switch off behaviour is exactly as before.
+ * writes nothing. The bot's inbound line and the web chat's resolver still do not read its answer (`shadowCompare`, by the dual-read wrapper in
+ * `shadow.ts`, logs the difference and returns the OLD answer; PR 6b changes that). Since PR 6a three consumers read it, but only through
+ * `identity/read.ts` and only with the trip's `single_identity_read` switch on (the photo saver, the site's photo credit, the People tile); with every
+ * trip's `single_identity` / `single_identity_read` switches off behaviour is exactly as before.
  * The old resolvers (`resolveTripPerson`, `resolveWhatsAppPerson`) are untouched and still the authority; `shadowCompare` below is how the
  * two are checked against each other before any read is flipped. The rows it reads are written by `write.ts` (also PR 3), shadowing the old
  * write sites, only with the switch on. No backfill yet (PR 4), so a trip's existing links are `person_missing_in_new` until then.

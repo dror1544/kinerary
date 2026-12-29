@@ -288,7 +288,13 @@ export async function setIdentity(
     const held = row.decided_by === null ? null : { decidedBy: row.decided_by, decidedAt: row.decided_at };
     if (row.state === "ignored") {
       // Lifting: only an organizer or the site lifts one of theirs, and the lift must itself outrank or follow the ignore.
-      if (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held)) return { kind: "superseded", reason: "ignored" };
+      // ONE EXCEPTION, the removal's own row (PR 6a, R2-2: no name, no provenance, an organizer's decision, the REMOVED ACCOUNT kept): the very same
+      // account coming back and claiming the sender (a dashboard code redeemed from the old number, which names the account) is the person returning,
+      // not somebody else's guess, so a claim of a person's own rank (self or above) that names that account and is LATER than the removal lifts it.
+      // A claim that names no account (a Telegram group claim) or another account does not, and neither does any earlier or lower-ranked decision.
+      const returning = row.participant_username === null && row.verified_via === null && row.decided_by === "organizer" && row.account_user_id !== null
+        && account === row.account_user_id && decisionRank(input.decidedBy) >= 2 && row.decided_at !== null && input.at.getTime() > row.decided_at.getTime();
+      if (!returning && (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held))) return { kind: "superseded", reason: "ignored" };
     } else if (row.participant_username === username) {
       // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person, and an EXPLICIT
       // account that differs from the row's (an old link made without the account that a stale row still holds: the role is derived from it, so a
@@ -565,10 +571,21 @@ export async function mergePresence(
 // ── Removal and the roster ───────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * A removed member's rows, on EVERY channel, deleted: the rows that name one of their traveller usernames and the rows that name their account.
- * DELETED, not marked: the resolver answers `none` for a deleted row (and the old `trip_person_links` are deleted too). NOT gated on the switch, on
- * purpose: a row that outlived an off/on cycle of the switch is the #908 bug again (a removed member's number still resolving to their name), and
- * a DELETE of rows nobody reads costs nothing when there are none. Runs on any client, including `removeMember`'s own transaction.
+ * A removed member's rows, on EVERY channel, ended. NOT gated on the switch, on purpose: a row that outlived an off/on cycle of the switch is the #908
+ * bug again (a removed member's number still resolving to their name), and the writes below cost nothing when there are no rows. Runs on any client,
+ * including `removeMember`'s own transaction. The rows ended are the ones that name one of the person's traveller usernames and the ones that name
+ * their account.
+ *
+ * TELEGRAM and WHATSAPP rows are NOT deleted any more (single-message-identity PR 6a, "R2-2"): each becomes an organizer-decided NAMELESS row (no
+ * username, no name, no provenance, `decided_by = organizer`, `decided_at` now, `state = ignored`, the removed account kept so a later return of the
+ * same person can be told from somebody else). The sender still resolves to nobody, and the decision outranks any later self-claim, bot guess or older
+ * site mapping: the trip site still maps a removed member's number to their username (their photos stay credited; it is not told to forget it), and
+ * once the username is handed to a DIFFERENT person by a new invite, a deleted row would let the five-minute site follow attach the old number to them.
+ * Only a LATER organizer decision, or the same account coming back (`removal.ts`), puts a name on the sender again. The unique-traveller index does not
+ * see these rows (no username), and an ignored row keeps no name (the table's CHECK). The prompt counters and times stay (nothing new is sent).
+ * WEB rows are deleted: their key is derived from the USERNAME, so a new holder of the name is the same sender by construction and no number outlives
+ * the person there.
+ * Returns the number of rows ended (both kinds).
  */
 export async function clearForRemoval(
   db: Queryable, tripId: string, who: { usernames?: readonly string[]; accountUserId?: string | null },
@@ -577,12 +594,20 @@ export async function clearForRemoval(
   const usernames = (who.usernames ?? []).filter((u): u is string => typeof u === "string" && u.length > 0);
   const account = typeof who.accountUserId === "string" && who.accountUserId.length > 0 ? who.accountUserId : null;
   if (usernames.length === 0 && account === null) return 0;
-  const result = await db.query(
-    `DELETE FROM control_plane.trip_identities
-      WHERE trip_id = $1 AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
+  const tombstoned = await db.query(
+    `UPDATE control_plane.trip_identities
+        SET participant_username = NULL, display_name = NULL, verified_via = NULL,
+            decided_by = 'organizer', decided_at = now(), state = 'ignored', account_user_id = $3
+      WHERE trip_id = $1 AND channel IN ('telegram', 'whatsapp')
+        AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
     [tripId, usernames, account],
   );
-  return result.rowCount ?? 0;
+  const deleted = await db.query(
+    `DELETE FROM control_plane.trip_identities
+      WHERE trip_id = $1 AND channel = 'web' AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
+    [tripId, usernames, account],
+  );
+  return (tombstoned.rowCount ?? 0) + (deleted.rowCount ?? 0);
 }
 
 /**

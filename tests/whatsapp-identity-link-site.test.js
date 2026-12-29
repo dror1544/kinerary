@@ -2,7 +2,7 @@
  * whatsapp-identity-link-site.test.js — the trip site's half of "a WhatsApp group member is recognised as a traveller"
  * (docs/specs/sprint-9/x-whatsapp-identity-link.md; Contracts "Trip site"; AC-5, AC-13, AC-15, AC-17 and the 401/403/404 matrix).
  *
- *   GET    /api/internal/control-plane/whatsapp-senders        the site's photo senders, a CLOSED list of eight fields, never the phone
+ *   GET    /api/internal/control-plane/whatsapp-senders        the site's photo senders, a CLOSED list of nine fields (the ninth, `assignedAt`, is when an organizer last decided the sender), never the phone
  *   PUT    /api/internal/control-plane/whatsapp-senders/:ref   this sender IS this member (the organizer page's own function)
  *   DELETE /api/internal/control-plane/whatsapp-senders/:ref   clear ONLY while the sender still names that member
  *
@@ -63,8 +63,8 @@ const put = (ref, username, tripId = TRIP_ID) => call('PUT', `/whatsapp-senders/
 const del = (ref, username, tripId = TRIP_ID) => call('DELETE', `/whatsapp-senders/${ref}`, { tripId, username });
 const withDb = (fn) => { const db = new Database(join(testDataDir(), 'trip.db')); try { return fn(db); } finally { db.close(); } };
 const sender = (ref, fields = {}) => withDb((db) => db.prepare(
-  'INSERT INTO whatsapp_senders (sender_ref, name, phone, username, ignored, first_seen, last_seen) VALUES (?,?,?,?,?,?,?)',
-).run(ref, fields.name === undefined ? 'Dana L' : fields.name, fields.phone === undefined ? PHONE : fields.phone, fields.username ?? null, fields.ignored ?? 0, fields.first ?? '2026-12-01T10:00:00.000Z', fields.last ?? '2026-12-04T10:00:00.000Z'));
+  'INSERT INTO whatsapp_senders (sender_ref, name, phone, username, ignored, first_seen, last_seen, assigned_by, assigned_at) VALUES (?,?,?,?,?,?,?,?,?)',
+).run(ref, fields.name === undefined ? 'Dana L' : fields.name, fields.phone === undefined ? PHONE : fields.phone, fields.username ?? null, fields.ignored ?? 0, fields.first ?? '2026-12-01T10:00:00.000Z', fields.last ?? '2026-12-04T10:00:00.000Z', fields.assignedBy ?? null, fields.assignedAt ?? null));
 const photo = (id, username, ref, at = '2026-12-03T09:00:00.000Z') => withDb((db) => db.prepare(
   "INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, sender_ref, lat, lng, place, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
 ).run(id, `${id}.jpg`, 'x.jpg', 'general', '', username, at, 'chat', `wa:${id}`, ref, 48.1, 7.3, 'Colmar', 'exif'));
@@ -107,7 +107,7 @@ test('the switch is off: GET and PUT are 409 feature_off and change nothing; DEL
   assert.equal((await del(OTHER, 'dave')).status, 200, 'a sender the site never saw is a no-op, not an error');
 });
 
-test('switched on: the list is the closed eight-field row, newest first, with the last photo and the photo count, and the phone number is in no byte of it', async () => {
+test('switched on: the list is the closed nine-field row, newest first, with the last photo and the photo count, and the phone number is in no byte of it', async () => {
   await stopTestServerKeepData();
   await boot({ whatsapp_identity_link: true }, true);
   reset();
@@ -124,14 +124,52 @@ test('switched on: the list is the closed eight-field row, newest first, with th
   assert.ok(!text.includes(PHONE), 'the phone number is in no response');
   const { senders } = JSON.parse(text);
   assert.deepEqual(senders.map((s) => s.ref), [REF, OTHER, THIRD]);
-  assert.deepEqual(senders[0], { ref: REF, name: 'Dana L', firstSeen: '2026-12-01T10:00:00.000Z', lastSeen: '2026-12-04T10:00:00.000Z', lastPhotoAt: '2026-12-04T09:30:00.000Z', photoCount: 2, username: null, ignored: false });
-  assert.deepEqual(Object.keys(senders[0]).sort(), ['firstSeen', 'ignored', 'lastPhotoAt', 'lastSeen', 'name', 'photoCount', 'ref', 'username']);
+  assert.deepEqual(senders[0], { ref: REF, name: 'Dana L', firstSeen: '2026-12-01T10:00:00.000Z', lastSeen: '2026-12-04T10:00:00.000Z', lastPhotoAt: '2026-12-04T09:30:00.000Z', photoCount: 2, username: null, ignored: false, assignedAt: null });
+  assert.deepEqual(Object.keys(senders[0]).sort(), ['assignedAt', 'firstSeen', 'ignored', 'lastPhotoAt', 'lastSeen', 'name', 'photoCount', 'ref', 'username']);
   assert.equal(senders[1].username, 'bob', 'an organizer\'s earlier assignment is reported (the control plane shows it as a suggestion, never writes it)');
   assert.equal(senders[2].ignored, true);
   // An assignment to a member who has since been removed is not an assignment.
   withDb((db) => db.prepare("UPDATE users SET removed_at = datetime('now') WHERE username = 'bob'").run());
   assert.equal(JSON.parse(await (await list()).text()).senders[1].username, null);
   withDb((db) => db.prepare('UPDATE users SET removed_at = NULL WHERE username = ?').run('bob'));
+});
+
+// R2-1 (single-message-identity PR 6a): the control plane can only tell an organizer's assignment made AFTER its own record from an older one if the
+// site says when. `assigned_at` is the site's own `datetime('now')` text (UTC, no zone); it is served as an ISO instant, or null.
+test('switched on: the list carries `assignedAt` (an ISO instant, or null) and nothing else new: no phone, no assigned_by, and still behind the exchange key', async () => {
+  reset();
+  sender(REF, { name: null, phone: null, username: 'bob', assignedBy: 'organizer-session', assignedAt: '2026-12-06 08:30:15' });
+  sender(OTHER, { name: 'Omri', username: null, assignedBy: 'control-plane', assignedAt: '2026-12-07T09:00:00.000Z' });
+  sender(THIRD, { name: 'Tali' }); // nobody ever decided about this one
+  const res = await list();
+  const text = await res.text();
+  console.log(`EVIDENCE site GET whatsapp-senders with assignedAt: HTTP ${res.status} body=${text}`);
+  assert.equal(res.status, 200);
+  const byRef = Object.fromEntries(JSON.parse(text).senders.map((s) => [s.ref, s]));
+  assert.equal(byRef[REF].assignedAt, '2026-12-06T08:30:15.000Z');
+  assert.equal(byRef[OTHER].assignedAt, '2026-12-07T09:00:00.000Z');
+  assert.equal(byRef[THIRD].assignedAt, null);
+  for (const s of Object.values(byRef)) assert.deepEqual(Object.keys(s).sort(), ['assignedAt', 'firstSeen', 'ignored', 'lastPhotoAt', 'lastSeen', 'name', 'photoCount', 'ref', 'username']);
+  for (const needle of [PHONE, 'organizer-session', 'control-plane', 'assigned_by']) assert.ok(!text.includes(needle), `${needle} is in the list`);
+  // The gate is unchanged: the same request without the exchange key, with the agent key, or with a member bearer never reaches it.
+  const login = await api('/api/auth/login', { method: 'POST', body: { username: 'bob', password: '1234' } });
+  const bearer = (await login.json()).token;
+  const organizerLogin = await api('/api/auth/login', { method: 'POST', body: { username: 'alice', password: '1234' } });
+  const organizerBearer = (await organizerLogin.json()).token;
+  for (const [label, headers] of [['no key', {}], ['the agent key', { 'x-api-key': AGENT_KEY }], ['a member bearer', { authorization: `Bearer ${bearer}` }], ['an organizer bearer', { authorization: `Bearer ${organizerBearer}` }]]) {
+    const refused = await list(headers);
+    const body = await refused.text();
+    console.log(`EVIDENCE site GET whatsapp-senders, ${label}: HTTP ${refused.status} body=${body}`);
+    assert.equal(refused.status, 401, label);
+    assert.ok(!body.includes('assignedAt') && !body.includes(REF), `${label}: nothing about a sender in the refusal`);
+  }
+  // A real assignment through the route stamps the time (the same function the organizer's page uses).
+  reset();
+  sender(REF);
+  assert.equal((await put(REF, 'dave')).status, 200);
+  const stamped = JSON.parse(await (await list()).text()).senders.find((s) => s.ref === REF);
+  assert.ok(Math.abs(Date.now() - Date.parse(stamped.assignedAt)) < 120_000, `assignedAt ${stamped.assignedAt} is the moment of the assignment`);
+  assert.equal(stamped.username, 'dave');
 });
 
 test('PUT: a sender nobody saw is created, takes the member, re-credits earlier GUEST photos only, and the sender\'s name and number are erased', async () => {

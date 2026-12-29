@@ -2,7 +2,7 @@
  * THE SITE'S MIRROR OF THE IDENTITY RECORD, PUSHED FROM HERE (single-message-identity project, PR 5 of 8; spec section 5).
  *
  * The trip site keeps a read-only copy of `trip_identities` (its `identity_mirror` table) so that the photo route and the Photo senders page can
- * read "who is this sender" without a round trip (the consumers are PR 6; nothing reads the copy yet). The control plane is the only writer: it
+ * read "who is this sender" without a round trip (its one reader so far is the site's photo route, PR 6a, only with `single_identity_read` on). The control plane is the only writer: it
  * PUSHES the whole set for a trip through the runtime gateway (`PUT /internal/t/<trip>/identities`, the exchange key; the site replaces its copy in
  * one transaction, so a replay changes nothing).
  *

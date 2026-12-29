@@ -12,7 +12,7 @@
  *     counted); a strict shape per channel (Telegram digits, `wa_`/`webu_` + 32 hex); unknown fields, a missing field, a duplicate, an array
  *     past the bound and a body of another shape are 400 and the stored set is left as it was; replace semantics, idempotent;
  *   - privacy: no response byte carries a sender key, a username or a time; no member-served route (config, the organizer's photo senders page,
- *     the member's own record) carries the table; the table is read by no route at all (PR 6 is its first reader).
+ *     the member's own record) carries the table; the table is read by no route at all (PR 6a).
  * Sender keys here are obviously synthetic.
  */
 import { test, before, after } from 'node:test';
@@ -197,7 +197,7 @@ test('a request with any wrong shape is 400 and leaves the stored set exactly as
   assert.equal((await put([])).status, 200);
 });
 
-test('no route serves the table: not the config, not the organizer\'s Photo senders page, not a member\'s own record; and the source reads it nowhere (PR 6 is its first reader)', async () => {
+test('no route serves the table: not the config, not the organizer\'s Photo senders page, not a member\'s own record; and the source reads it in exactly one place (the photo route\'s `mirroredSenderDecision`, PR 6a)', async () => {
   assert.equal((await put([row(), row({ channel: 'telegram', senderKey: TG, username: 'dave' }), row({ channel: 'web', senderKey: WEB, username: 'bob' })])).status, 200);
   const member = await token('bob');
   const organizer = await token('alice');
@@ -211,9 +211,13 @@ test('no route serves the table: not the config, not the organizer\'s Photo send
     }
   }
   console.log(`EVIDENCE no member-served route carries the mirror: ${probes.join('; ')}`);
-  // The only statements that name the table: its creation and the route's own DELETE + INSERT.
+  // The only statements that name the table: its creation, the route's own DELETE + INSERT, and ONE read: the photo route's (PR 6a), which returns a
+  // decision about one WhatsApp sender to the control plane's own caller and serves no row (the photo response carries a photo's username and guest flag).
   const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'server', 'server.js'), 'utf8');
   const uses = source.split('\n').filter((line) => /identity_mirror/.test(line) && !/^\s*(\/\/|\*)/.test(line));
-  assert.ok(!uses.some((line) => /SELECT/i.test(line)), `nothing selects from identity_mirror: ${uses.join(' | ')}`);
+  const selects = uses.filter((line) => /SELECT/i.test(line));
+  assert.equal(selects.length, 1, `exactly one select from identity_mirror: ${uses.join(' | ')}`);
+  assert.match(selects[0], /channel = 'whatsapp' AND sender_key = \?/, 'and it reads one WhatsApp sender by its key');
+  assert.ok(source.slice(source.indexOf('function mirroredSenderDecision')).split('\n}\n')[0].includes(selects[0].trim()), 'inside mirroredSenderDecision');
   assert.equal((await put([])).status, 200);
 });

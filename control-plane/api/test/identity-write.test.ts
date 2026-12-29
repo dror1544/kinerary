@@ -339,13 +339,23 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
         assert.equal((await resolveIdentity(pool, tripId, ch, keys[ch])).kind, "found", `${ch} resolves before`);
       }
       assert.deepEqual(await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member }), { ok: true });
-      for (const ch of ["telegram", "whatsapp", "web"] as const) assert.deepEqual(await resolveIdentity(pool, tripId, ch, keys[ch]), { kind: "none" }, `${ch} is none after`);
-      assert.deepEqual(await resolveIdentity(pool, tripId, "whatsapp", byAccount), { kind: "none" }, "the row naming the account");
+      // Telegram and WhatsApp rows become the removal's NAMELESS organizer-decided row (R2-2: not deleted, so a site mapping that outlives the person
+      // cannot be handed to the next holder of the username); the web row, keyed by the username itself, is deleted.
+      const nobody = async (ch: "telegram" | "whatsapp" | "web", key: string) => {
+        const r = await resolveIdentity(pool, tripId, ch, key);
+        return r.kind === "found" ? [r.identity.username, r.identity.displayName, r.identity.role, r.identity.noPersonReason] : r.kind;
+      };
+      assert.deepEqual(await nobody("telegram", keys.telegram), [null, null, null, "ignored"], "telegram: a row that is nobody");
+      assert.deepEqual(await nobody("whatsapp", keys.whatsapp), [null, null, null, "ignored"], "whatsapp: a row that is nobody");
+      assert.equal(await nobody("web", keys.web), "none", "web: deleted");
+      assert.deepEqual(await nobody("whatsapp", byAccount), [null, null, null, "ignored"], "the row naming the account");
       assert.equal((await resolveIdentity(pool, tripId, "whatsapp", otherKeys.whatsapp)).kind, "found", "someone else's row is untouched");
       await enable(tripId, "single_identity", false);
-      assert.equal(await count(tripId), 1, "the rows are gone, not hidden by the switch");
+      assert.equal(await count(tripId), 4, "the other member's row, and the removal's three nameless rows (telegram, whatsapp, the account's): the web row is gone, nothing is hidden by the switch");
+      const named = (await pool.query("SELECT sender_key, participant_username, account_user_id FROM control_plane.trip_identities WHERE trip_id = $1 AND participant_username IS NOT NULL", [tripId])).rows;
+      assert.deepEqual(named.map((r) => r.participant_username), ["avi"], "nobody but the other member is named any more");
     });
-    test("with the switch OFF the rows a member left from an earlier on-period are still cleared", async () => {
+    test("with the switch OFF the rows a member left from an earlier on-period are still ended (made nameless)", async () => {
       const { tripId, ownerId } = await world();
       const member = await mkUser(pool, "Lee"); await mkMember(pool, tripId, member, "member");
       await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'lee', $3)", [member, tripId, "h".repeat(40)]);
@@ -353,7 +363,8 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
       await setIdentity(pool, tripId, "whatsapp", key, { username: "lee", decidedBy: "self", verifiedVia: "group_membership", at: T0 });
       await enable(tripId, "single_identity", false);
       assert.deepEqual(await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member }), { ok: true });
-      assert.equal(await count(tripId), 0);
+      assert.deepEqual((await pool.query("SELECT participant_username, state, decided_by, account_user_id FROM control_plane.trip_identities WHERE trip_id = $1", [tripId])).rows,
+        [{ participant_username: null, state: "ignored", decided_by: "organizer", account_user_id: member }]);
     });
     test("a failure clearing identity rows never fails the removal (a real error, in the removal's own savepoint)", async () => {
       const { tripId, ownerId } = await world();
@@ -367,7 +378,7 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
       const status = (await pool.query("SELECT status FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2", [tripId, member])).rows[0].status;
       assert.equal(status, "revoked");
     });
-    test("clearForRemoval: nothing named, nothing deleted", async () => {
+    test("clearForRemoval: nothing named, nothing ended", async () => {
       const { tripId } = await world();
       await setIdentity(pool, tripId, "whatsapp", wa(), { username: "zack", decidedBy: "self", verifiedVia: "group_membership", at: T0 });
       assert.equal(await clearForRemoval(pool, tripId, {}), 0);
@@ -566,8 +577,9 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
         await holder.query("COMMIT"); holder.release();
         assert.deepEqual(await removal, { ok: true });
         await shadowSettled();
-        assert.deepEqual(await rowsOf(tripId), [], `no row for the removed member (mirror first: ${mirrorFirst})`);
-        assert.deepEqual(await resolveIdentity(pool, tripId, "telegram", key), { kind: "none" });
+        assert.deepEqual((await rowsOf(tripId)).filter((r) => r.participant_username !== null), [], `no row names the removed member (mirror first: ${mirrorFirst})`);
+        const after = await resolveIdentity(pool, tripId, "telegram", key);
+        assert.ok(after.kind === "none" || (after.kind === "found" && after.identity.username === null), `nobody (mirror first: ${mirrorFirst})`);
       }
     });
 
@@ -592,8 +604,9 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
         await holder.query("COMMIT"); holder.release();
         assert.deepEqual(await removal, { ok: true });
         await shadowSettled();
-        assert.deepEqual(await rowsOf(tripId), [], `no row (mirror first: ${mirrorFirst})`);
-        assert.deepEqual(await resolveIdentity(pool, tripId, "telegram", key), { kind: "none" });
+        assert.deepEqual((await rowsOf(tripId)).filter((r) => r.participant_username !== null), [], `no row names the removed member (mirror first: ${mirrorFirst})`);
+        const after = await resolveIdentity(pool, tripId, "telegram", key);
+        assert.ok(after.kind === "none" || (after.kind === "found" && after.identity.username === null), `nobody (mirror first: ${mirrorFirst})`);
       }
     });
 

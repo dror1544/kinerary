@@ -32,7 +32,10 @@
  *
  * DECISION TIMES COME FROM THE SOURCE, never from the clock: a link's `created_at`, a presence row's last seen. A decision taken live since is
  * therefore always the later one and wins; a re-run writes the same values and so changes nothing. The one exception is a row made from the
- * SITE's assignment, which carries no time on the existing GET: it is stamped with the run's time and is only ever made where there is no row.
+ * SITE's assignment: dated by the site's own `assignedAt` where it beats an organizer's Release here (PR 6a, R2-1: strictly later, never equal, never
+ * without a time), else stamped with the run's time, and only ever made where there is no row (or the Release/removal row the site's later decision
+ * replaces). A WhatsApp name the site maps for a username that was REMOVED from the trip is refused unless the site decided after the removal, or the
+ * removed account holds the name again (`removal.ts`, R2-2).
  *
  * DRY RUN is the same code ending in ROLLBACK, so its counts are exactly what `--execute` would do, one for one (a test pins it). With the switch
  * OFF neither a dry run nor an execute reads or writes the new table or takes its lock (`disabled`, counts zero): a preview that held the lock
@@ -57,6 +60,7 @@ import { HttpTripPhotoGateway } from "../relay/trip-photo-gateway.js";
 import { httpSenderSite, type SiteSender, type SiteSenderRead } from "../relay/whatsapp/identity-claim.js";
 import { fetchTripRoster } from "../people.js";
 import { SINGLE_IDENTITY_SWITCH, type DecidedBy } from "./resolve.js";
+import { NO_REMOVALS, readRemovalFacts, siteNameStands, type RemovalFacts } from "./removal.js";
 import {
   clearLink, identityLockKey, ignoreSender, mergePresence, setAccountLink, setIdentity, setTimeouts,
   type PresenceMerge, type WriteOptions, type WriteOutcome,
@@ -85,7 +89,9 @@ export interface SiteReader {
  * without it gets no site WhatsApp step; (2) the Telegram ids come from `photo-settings.participants`, which is EMPTY while both photo switches are
  * off and does not say whether an id is a login id or a self-claim, so a trip without the photo switches gets no site Telegram step (the control
  * plane already holds the claims it made itself); the backfill does not call a route whose switch is off (the senders route on a trip with
- * `whatsapp_identity_link` off, the participants list while both photo switches are off) and its report says `feature_off`; (3) the senders list carries no assignment time, so a row made from it is stamped with the run's time.
+ * `whatsapp_identity_link` off, the participants list while both photo switches are off) and its report says `feature_off`; (3) the senders list
+ * carries `assignedAt` since PR 6a (when an organizer last decided the sender on the site); a site from before that sends none, and a row made from
+ * a list entry with no time is stamped with the run's time, as before.
  * Closing (1) and (2) needs a site route, which is PR 5's.
  */
 export function httpSiteReader(deps: { runtimeOrigin: string; exchangeKey: string; log?: (line: string) => void; fetchImpl?: typeof fetch }): SiteReader {
@@ -206,6 +212,8 @@ interface PlanInput {
   telegramIds: ReadonlyArray<{ telegramId: string; username: string }> | null;
   /** Telegram senders the old tables show an organizer's Release of (a `blocked` identity prompt, blocked for ever), with when it was decided. */
   telegramReleases?: ReadonlyMap<string, Date>;
+  /** The trip's removed usernames and who holds each name now (`removal.ts`); absent = none removed. */
+  removal?: RemovalFacts;
   now: Date;
 }
 interface Plan { ops: Op[]; counts: Record<Step, StepCounts> }
@@ -229,6 +237,7 @@ export function planBackfill(input: PlanInput): Plan {
   const counts: Record<Step, StepCounts> = { telegramLinks: zero(), whatsappLinks: zero(), presence: zero(), site: zero() };
   const ops: Op[] = [];
   const { roster, now } = input;
+  const removal = input.removal ?? NO_REMOVALS;
 
   const link = new Map<string, LinkRow>();
   for (const row of input.links) {
@@ -287,8 +296,9 @@ export function planBackfill(input: PlanInput): Plan {
       : input.telegramReleases?.get(row.key);
     cleared.add(slot(row.channel, row.key));
     if (releasedAt) {
-      // (The WhatsApp Release carries no time of its own; it is dated a millisecond before the run's `now`. A site assignment that is still there
-      // does NOT beat it: the site's list carries no time either, so the site step counts the sender as a conflict and leaves the Release standing.)
+      // (The WhatsApp Release carries no time of its own; it is dated a millisecond before the run's `now`, which is LATER than any decision the site
+      // dated before this run. A site assignment that is still there therefore does NOT beat it: the site step counts the sender as a conflict and
+      // leaves the Release standing, whatever `assignedAt` says. A real, live Release is dated by its own writer and does lose to a later site decision.)
       ops.push({ step, kind: "release", channel: row.channel, key: row.key, at: releasedAt });
       existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: "organizer", decidedAt: releasedAt, accountUserId: null });
     } else {
@@ -332,7 +342,16 @@ export function planBackfill(input: PlanInput): Plan {
       const siteUsername = channel === "whatsapp" ? S?.username ?? null : tgSite.get(key) ?? null;
       const siteName = rosterName(siteUsername);
       if (siteUsername !== null && siteName === undefined) counts.site.skipped += 1; // the site names someone its roster cannot vouch for
-      const siteOk = siteUsername !== null && siteName !== undefined ? siteUsername : null;
+      let siteOk = siteUsername !== null && siteName !== undefined ? siteUsername : null;
+      // R2-2: a WhatsApp number the site still maps to a username that was REMOVED and has since been handed to somebody else is not that somebody's
+      // number. The site's mapping stands only if it was made AFTER the removal (`assignedAt`, served since 6a; no time = not later), or the name's
+      // holder is the account whose rows the removal made nameless (the same person, invited back). Telegram is not guarded here: its site mapping is
+      // the CURRENT holder's own id, read from the roster row, not a number that outlives the person.
+      const siteAssignedAt = channel === "whatsapp" ? at(S?.assignedAt) : null;
+      if (siteOk !== null && channel === "whatsapp" && !siteNameStands(siteOk, siteAssignedAt, removal, E?.accountUserId ?? null)) {
+        counts.site.skipped += 1;
+        siteOk = null;
+      }
 
       if (L) {
         if (L.username === null) {
@@ -355,9 +374,17 @@ export function planBackfill(input: PlanInput): Plan {
         // An organizer's decision that left the sender with NO traveller (a Release, or an ignore) outranks a site assignment that carries no time:
         // the existing GET gives none, so the claim below would be stamped `now` and beat the organizer's older decision. It is a conflict, counted
         // and never merged; only a LATER organizer decision (or the site's own live follow, which has a time) changes the sender.
-        if (E && E.username === null && E.decidedBy === "organizer") { contest(channel, key, "site"); continue; }
+        // R2-1: the site now says WHEN it decided (`assignedAt`). A decision strictly later than the organizer's here is the later organizer decision
+        // and wins (it is dated by the site's own time, so a re-run writes the same value); an older one, or one with no time, does not. The same
+        // person returning after a removal (the row is the removal's, and its account now holds the name) is allowed too, dated by the run.
+        let claimAt = now;
+        if (E && E.username === null && E.decidedBy === "organizer") {
+          const laterOnSite = siteAssignedAt !== null && E.decidedAt !== null && siteAssignedAt.getTime() > E.decidedAt.getTime();
+          const returned = E.accountUserId !== null && removal.removedAt.has(siteOk) && removal.holders.get(siteOk) === E.accountUserId && E.decidedAt !== null && now.getTime() > E.decidedAt.getTime();
+          if (laterOnSite) claimAt = siteAssignedAt!; else if (!returned) { contest(channel, key, "site"); continue; }
+        }
         claims.set(slot(channel, key), {
-          channel, key, username: siteOk, via: "site_assignment", decidedBy: "site", at: now, seenAt: later(at(S?.lastSeen), at(S?.firstSeen)) ?? now,
+          channel, key, username: siteOk, via: "site_assignment", decidedBy: "site", at: claimAt, seenAt: later(at(S?.lastSeen), at(S?.firstSeen)) ?? now,
           displayName: siteName ?? null, accountUserId: null,
           step: "site", fromSite: true,
         });
@@ -525,6 +552,9 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
       [tripId],
     );
 
+    // The removed names (and who holds each now) for the site's WhatsApp names: read under the lock, so a removal is either in it or waits for this run.
+    const removal = await readRemovalFacts(client, tripId, (senders ?? []).map((sender) => sender.username).filter((name): name is string => name !== null));
+
     // An organizer's Release of a Telegram sender is a `blocked` prompt (blocked for ever); its decision time is the Release's.
     const releaseRows = await client.query<{ telegram_user_id: string; decided_at: Date | null }>(
       `SELECT telegram_user_id, max(COALESCE(decided_at, created_at)) AS decided_at FROM control_plane.telegram_identity_prompts
@@ -532,7 +562,7 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
       [tripId],
     );
     const plan = planBackfill({
-      now, roster, senders,
+      now, roster, senders, removal,
       telegramReleases: new Map(releaseRows.rows.filter((row) => row.decided_at instanceof Date).map((row) => [row.telegram_user_id, row.decided_at as Date])),
       telegramIds: telegramRead,
       links: linkRows.rows.filter((row) => row.platform === "telegram" || row.platform === "whatsapp").map((row) => ({

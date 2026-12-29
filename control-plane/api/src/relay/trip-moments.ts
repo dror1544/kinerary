@@ -29,6 +29,8 @@ import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { resolveChatRoute, tripLanguage, type InlineKeyboard } from "../chat-router.js";
 import { featureEnabled } from "../feature-switches.js";
+import { readIdentity, type IdentityRead } from "../identity/read.js";
+import type { IdentityChannel } from "../identity/resolve.js";
 import { structuredLog } from "../redaction.js";
 import { addressedMark } from "./stay-silent.js";
 import type { InboundTurn, MomentsPort, RoutedCompanionRoute } from "./companion-gate.js";
@@ -85,6 +87,11 @@ export interface TripMomentsDeps {
   resolvePerson(tripId: string, senderId: string): Promise<(TripPerson & { role?: string }) | null>;
   /** Who a WhatsApp sender (an alias) is on a trip: the participant their person link names. Absent: WhatsApp photos are not saved. */
   resolveWhatsAppPerson?(tripId: string, senderId: string): Promise<(TripPerson & { role?: string; username: string }) | null>;
+  /**
+   * What the identity record says about a sender, for the photo saver's "who sent this" (single-message-identity PR 6a). Absent: the real read
+   * (`identity/read.ts`, over `db`, answering `off` unless the trip has `single_identity` and `single_identity_read` on). A test substitutes it.
+   */
+  readIdentity?(tripId: string, channel: IdentityChannel, senderKey: string): Promise<IdentityRead>;
   /** Where a photo's outcome is written for the companion to ask about (counts only). Absent: the control-plane database. */
   recordPhotoOutcome?(entry: PhotoOutcomeEntry, outcome: PhotoOutcome): Promise<void>;
   /** The trip's open WhatsApp group chats (aliases), for "upload the photos from the group" said in a private chat. Absent: the database. */
@@ -255,10 +262,20 @@ export class TripMoments implements MomentsPort {
       gateway: deps.gateway,
       fetchAttachment: deps.fetchAttachment,
       senderOf: async (job) => {
+        // THE IDENTITY RECORD, where the trip has switched to reading it (`single_identity_read`; single-message-identity PR 6a). One call, for either
+        // platform: a sender the record names is sent as `senderUsername` (never together with the raw `sender`: the site refuses both at once), and one
+        // it does not name is unknown, whatever the old tables still say. With the switch off, or the record unreadable, the answer below is the old one,
+        // exactly as it was.
+        const channel = job.platform === "whatsapp" ? "whatsapp" : "telegram";
+        const read = job.sender
+          ? await (this.deps.readIdentity ?? ((tripId, chan, key) => readIdentity(this.deps.db, tripId, chan, key, { log: this.deps.log })))(job.tripId, channel, job.sender).catch((): IdentityRead => ({ kind: "error" }))
+          : ({ kind: "off" } as IdentityRead);
+        if (read.kind === "person") return { sender: null, senderUsername: read.username };
+        const unknown = read.kind === "nobody";
         if (job.platform !== "whatsapp") return { sender: job.sender };
         // A WhatsApp sender is attributed by the participant their person link names, looked up as the photo is saved so a link
         // made or removed meanwhile is honoured. No link, or no resolver: the site files it as a guest, as for an unknown Telegram id.
-        const person = job.sender ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;
+        const person = job.sender && !unknown ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;
         if (person?.username) return { sender: null, senderUsername: person.username };
         // Nobody the control plane linked: the site gets who WhatsApp says sent it, so an organizer can assign it once.
         // The site takes a name or a number only together with the sender id (it refuses either alone, and a refusal loses the photo), so a
