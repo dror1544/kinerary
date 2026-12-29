@@ -28,6 +28,7 @@ import { canonical, entryIdentity, stripVisitMarkers } from "./answer-merge.js";
 import { looksLikeDate, placeYearlessDay, readDayMonth, readFullDate } from "./date-words.js";
 import { applyOps, draftDigest, warningLines, type Line, type Op } from "./typed-changes.js";
 import { listAnswerSources, type SourceDisposition } from "./answer-provenance.js";
+import { resolveTypedOption } from "./choice-aliases.js";
 
 /**
  * Which documents support which confirmed answers, pinned to the version being
@@ -498,6 +499,14 @@ export interface TripCard {
   startDate: string | null;
   endDate: string | null;
   tripType: string | null;
+  /**
+   * What the organizer wrote beside "Other" on the form (optional, Dror 2026-12-26). Read only when `tripType` is
+   * `other`, and the way a typed Other answer is read: one of the interview's own types when it plainly names one
+   * (`choice-aliases.ts`), the organizer's own words otherwise.
+   */
+  tripTypeOther?: string | null;
+  /** `backpacker_trips` is on for this trip: a description that says backpacking also answers `trip_style`. */
+  backpackerTrips?: boolean;
 }
 
 /** The dashboard's trip types the interview has an equivalent for. `group` and `other` are asked (owner decision, 2026-10-30). */
@@ -528,7 +537,28 @@ export function seedAnswersFromCard(card: TripCard): AnswerStore {
   // Own keys only: a card holding "constructor" must not resolve against Object.prototype.
   const interviewType = card.tripType !== null && Object.hasOwn(CARD_TRIP_TYPES, card.tripType) ? CARD_TRIP_TYPES[card.tripType] : undefined;
   if (interviewType !== undefined) accept("trip_type", interviewType, null);
+  const described = card.tripType === "other" ? otherDescription(card.tripTypeOther) : null;
+  if (described !== null) {
+    const typeQuestion = INTAKE_QUESTIONS.find((q) => q.id === "trip_type")!;
+    const named = resolveTypedOption("trip_type", described, (typeQuestion.options ?? []).map((o) => o.id));
+    accept("trip_type", named ?? "other", named ? null : described);
+    if (card.backpackerTrips === true) {
+      const styleQuestion = INTAKE_QUESTIONS.find((q) => q.id === "trip_style")!;
+      const style = resolveTypedOption("trip_style", described, (styleQuestion.options ?? []).map((o) => o.id));
+      if (style !== null) accept("trip_style", style, null);
+    }
+  }
   return seed;
+}
+
+/**
+ * The Other description as the seed takes it: whitespace folded, and at least two letters (the same floor a typed Other
+ * answer has), or null. Its length is left to `validateAnswer`, so a description the question would refuse is not seeded.
+ */
+function otherDescription(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/\s+/g, " ").trim();
+  return (text.match(/\p{L}/gu)?.length ?? 0) >= 2 ? text : null;
 }
 
 function textAnswer(answers: AnswerStore, questionId: string): string | null {
@@ -3476,8 +3506,10 @@ export async function startSessionInTx(
       start_date: string | null;
       end_date: string | null;
       trip_type: string | null;
+      trip_type_other: string | null;
     }>(
-      `SELECT lifecycle_state, destination_label, start_date::text AS start_date, end_date::text AS end_date, trip_type
+      `SELECT lifecycle_state, destination_label, start_date::text AS start_date, end_date::text AS end_date, trip_type,
+              draft_inputs->>'trip_type_other' AS trip_type_other
          FROM control_plane.trips WHERE id = $1 FOR UPDATE`,
       [enrollment.tripId],
     );
@@ -3551,8 +3583,11 @@ export async function startSessionInTx(
         if (!prior) resumeDeclined = "CHAT_NOT_THE_OWNERS";
       }
     }
+    // Read before the seed, because the Other description answers the travel style only while the switch is on.
+    const backpackerTrips = await backpackerSwitchOn(client, enrollment.tripId);
     const cardSeed = seedAnswersFromCard({
       destination: trip.destination_label, startDate: trip.start_date, endDate: trip.end_date, tripType: trip.trip_type,
+      tripTypeOther: trip.trip_type_other, backpackerTrips,
     });
     // The card seeds only what is still unanswered: a carried answer is the organizer's own and is never overwritten
     // by the card (#438 AC-4 still holds, and so does #513 AC-5). Own keys, so "constructor" is not an answer.
@@ -3616,7 +3651,6 @@ export async function startSessionInTx(
       organizerName = named.rows[0]?.given_name?.trim() || telegramName?.firstName?.trim() || null;
     }
     const carriedUi = prior ? carriedUiState(parseUiState(prior.ui_state)) : {};
-    const backpackerTrips = await backpackerSwitchOn(client, enrollment.tripId);
     const uiState: InterviewUiState = {
       ...carriedUi,
       ...(backpackerTrips ? { backpackerTrips: true } : {}),

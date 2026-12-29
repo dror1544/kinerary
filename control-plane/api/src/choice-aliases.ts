@@ -37,6 +37,11 @@ const ALIASES: Readonly<Record<string, Readonly<Record<string, readonly string[]
     friends: ["חברים", "חברות", "חבר'ה", "חברה", "friends"],
     solo: ["solo", "סולו", "לבד", "alone", "by myself", "on my own"],
   },
+  // The travel style (behind backpacker_trips). Read from the dashboard's "Other" description (2026-12-26), so "backpacking in
+  // South America" needs no second question. Only Backpacking has words: "planned" is never guessed from free text.
+  trip_style: {
+    backpacking: ["backpacking", "backpacker", "backpackers", "backpack", "תרמילאים", "תרמילאות", "תרמילאי", "תרמילאית", "תרמיל"],
+  },
 };
 
 /**
