@@ -1074,6 +1074,78 @@ async function tripWhatsappSendersRoute(req, res, tripId, kind, ref) {
   return json(res, 502, { error: "UPSTREAM_ERROR" });
 }
 
+// THE CONTROL PLANE'S IDENTITY RECORD, MIRRORED TO THE SITE (single-message-identity project, PR 5; spec section 5). One server-to-server route on
+// the exchange key, shaped like the ones above: the trip is reached with the key the ROUTE says it holds, a redirect is never followed, what is
+// sent upstream is rebuilt HERE from the path's trip id and a closed set of validated fields (a body that carries any other field, or any row that
+// does not have exactly the eight, is refused before the site is asked), and the ANSWER is built here from a closed set too.
+//   PUT /internal/t/<trip>/identities  { identities: [ { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy } ] }
+//                                      200 { ok, stored, refused } | 400 | 404 | 409 { error: "feature_off" }
+// A sender key is a raw channel id: it rides the request BODY (never a path or query, which a proxy or log would keep) and is in NO answer and NO
+// log line. At most 500 rows (the site's own bound).
+const IDENTITIES_MAX_ROWS = 500;
+const IDENTITIES_BODY_MAX_BYTES = 256 * 1024;
+const IDENTITY_KEY_SHAPES = { telegram: /^[0-9]{1,20}$/, whatsapp: /^wa_[0-9a-f]{32}$/, web: /^webu_[0-9a-f]{32}$/ };
+const IDENTITY_STATES = new Set(["seen", "left", "ignored"]);
+const IDENTITY_DECIDERS = new Set(["organizer", "self", "system", "site"]);
+const IDENTITY_FIELDS = ["channel", "senderKey", "username", "state", "firstSeen", "lastSeen", "lastPhotoAt", "decidedBy"];
+function cleanIdentityRow(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  if (Object.keys(row).length !== IDENTITY_FIELDS.length || !IDENTITY_FIELDS.every((field) => Object.prototype.hasOwnProperty.call(row, field))) return null;
+  const { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy } = row;
+  if (typeof channel !== "string" || !Object.prototype.hasOwnProperty.call(IDENTITY_KEY_SHAPES, channel)) return null;
+  if (typeof senderKey !== "string" || !IDENTITY_KEY_SHAPES[channel].test(senderKey)) return null;
+  if (username !== null && (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username))) return null;
+  if (typeof state !== "string" || !IDENTITY_STATES.has(state)) return null;
+  for (const at of [firstSeen, lastSeen]) if (typeof at !== "string" || !ISO_INSTANT.test(at) || Number.isNaN(Date.parse(at))) return null;
+  if (lastPhotoAt !== null && (typeof lastPhotoAt !== "string" || !ISO_INSTANT.test(lastPhotoAt) || Number.isNaN(Date.parse(lastPhotoAt)))) return null;
+  if (decidedBy !== null && (typeof decidedBy !== "string" || !IDENTITY_DECIDERS.has(decidedBy))) return null;
+  return { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy };
+}
+async function tripIdentitiesRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body;
+  try { body = await readJson(req, IDENTITIES_BODY_MAX_BYTES); }
+  catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+  const keys = Object.keys(body);
+  // The trip id may be in the body (optional); if it is there it must be the path's. No other field is read.
+  if (keys.some((key) => key !== "identities" && key !== "tripId") || (body.tripId !== undefined && body.tripId !== tripId)) return json(res, 400, { error: "INVALID_REQUEST" });
+  if (!Array.isArray(body.identities) || body.identities.length > IDENTITIES_MAX_ROWS) return json(res, 400, { error: "INVALID_REQUEST" });
+  const rows = body.identities.map(cleanIdentityRow);
+  if (!rows.every(Boolean) || new Set(rows.map((row) => `${row.channel}\u0000${row.senderKey}`)).size !== rows.length) return json(res, 400, { error: "INVALID_REQUEST" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/identities`, {
+      method: "PUT", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" }, body: JSON.stringify({ tripId, identities: rows }),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_identities_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // A site with no such route yet (an older release) answers 404, passed on as 404.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const count = (value) => (Number.isInteger(value) && value >= 0 && value <= IDENTITIES_MAX_ROWS ? value : null);
+  if (response.status === 200 && answer && answer.ok === true && count(answer.stored) !== null && count(answer.refused) !== null) {
+    return json(res, 200, { ok: true, stored: answer.stored, refused: answer.refused });
+  }
+  if (response.status === 409 && answer && answer.error === "feature_off") return json(res, 409, { error: "feature_off" });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_identities_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
 async function tripChatMedia(req, res, tripId, mediaId) {
   req.resume();
   const abort = new AbortController();
@@ -1541,6 +1613,8 @@ export function createRuntimeGateway() {
       if (internalWhatsappSender && (req.method === "PUT" || req.method === "DELETE")) {
         return await tripWhatsappSendersRoute(req, res, decodeURIComponent(internalWhatsappSender[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalWhatsappSender[2]));
       }
+      const internalIdentities = url.pathname.match(/^\/internal\/t\/([^/]+)\/identities$/);
+      if (internalIdentities && req.method === "PUT") return await tripIdentitiesRoute(req, res, decodeURIComponent(internalIdentities[1]));
       const internalCredit = url.pathname.match(/^\/internal\/t\/([^/]+)\/photos\/credit$/);
       if (internalCredit && req.method === "POST") return await tripIdentityRoute(req, res, decodeURIComponent(internalCredit[1]), "credit", null);
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);

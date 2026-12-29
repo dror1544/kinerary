@@ -1883,6 +1883,8 @@ class ProvisionerWorker:
                       AND  pa.expires_at > now()
                       AND  pa.plan_digest = p.digest
                       AND  t.suspended_at IS NULL
+                      -- its owner asked for it to be deleted (trip-deletion-request.ts)
+                      AND  t.deletion_requested_at IS NULL
                       -- a requeued job waits out its retry backoff
                       -- (RETRY_BACKOFF_*); NULL for a job never yet failed
                       AND  (j.lease_expires_at IS NULL OR j.lease_expires_at <= now())
