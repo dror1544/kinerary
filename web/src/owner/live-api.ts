@@ -41,7 +41,7 @@ export interface LiveTripRow {
 export interface LiveSnapshot {
   generatedAt: string; cursor: number; windows: { fiveMinutesSince: string; todaySince: string };
   trips: LiveTripRow[]; changes: LiveChange[]; health: LiveHealth;
-  /** The slug of each trip `changes` names, by id, active or not. Absent on an older server. */
+  /** The slug, by id, of each trip that changed in the last day, active or not; never a retired one. Absent on an older server. */
   tripSlugs?: Record<string, string>;
 }
 
