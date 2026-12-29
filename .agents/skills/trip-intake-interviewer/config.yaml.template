@@ -35,3 +35,13 @@ mcp_servers:
 # context at 272K, so auto-compaction was raised..." reached the organizer.
 compression:
   codex_gpt55_autoraise_notice: false
+
+
+# The working directory of the file tools (read_file, search_files, write_file, patch): this profile's own home. A
+# relative path resolves against terminal.cwd; unset, that is the directory the gateway was started in, the Hermes data
+# directory that holds every profile, and Hermes patch 0007 (control-plane/deployment/hermes-patches) refuses what a
+# profile reaches outside its own folder. ${HERMES_HOME} is Hermes' own reference to the active home; it names no path
+# of any deployment. Merge it like the blocks above: `hermes -p trip-intake config set terminal.cwd '${HERMES_HOME}'`
+# (single quotes, so the shell leaves it for Hermes).
+terminal:
+  cwd: ${HERMES_HOME}
