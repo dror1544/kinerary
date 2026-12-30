@@ -36,11 +36,13 @@ import psycopg
 from psycopg.rows import dict_row
 
 from control_plane_worker import trip_delete as td
+from control_plane_worker.companion_profile import forced_command_argv
 from control_plane_worker.__main__ import build_parser, main, poll_loop, teardown_adapter
 from control_plane_worker.gateway_reconcile import GatewayFacts, decide, load_facts
 from control_plane_worker.provisioner import ProvisionerWorker
 from control_plane_worker.transformer import derive_trip_slug
 
+from tests.support.host_codes import exception_classes, host_codes
 from tests.support.test_database import test_database_url
 from tests.test_routing import _REQUIRED_BASE
 from tests.test_provisioner import (
@@ -83,9 +85,15 @@ def step(name: str, result: str = "done", code: str | None = None, **counts: int
     return out
 
 
+def full_steps(*given: dict) -> list:
+    """Every step of a close, once, in the host's order; an entry in `given` replaces the plain one of its name."""
+    by_name = {entry["name"]: entry for entry in given}
+    return [by_name.get(name) or step(name, "nothing to do") for name in td.STEP_NAMES]
+
+
 def closed_answer(request_id: str, steps: list | None = None) -> tuple[int, bytes]:
     body = {"ok": True, "request_id": request_id, "phase": "close",
-            "steps": steps if steps is not None else [step("database"), step("profile", "nothing to do")], "failed_step": None}
+            "steps": steps if steps is not None else full_steps(step("database")), "failed_step": None}
     return 0, (json.dumps(body) + "\n").encode()
 
 
@@ -124,12 +132,60 @@ class ParseAnswer(unittest.TestCase):
         return td.parse_answer(status, raw, RID)
 
     def full(self, **over):
-        return {"ok": True, "request_id": RID, "phase": "close", "steps": [step("database")], "failed_step": None, **over}
+        return {"ok": True, "request_id": RID, "phase": "close", "steps": full_steps(step("database")), "failed_step": None, **over}
 
     def test_closed_is_exit_0_ok_no_failed_step_and_nothing_failed(self):
         answer = self.parse(0, self.full())
         self.assertEqual((answer.outcome, answer.failed_step, answer.code), ("closed", None, None))
-        self.assertEqual([s["name"] for s in answer.steps], ["database"])
+        self.assertEqual([s["name"] for s in answer.steps], list(td.STEP_NAMES))
+
+    def test_closed_needs_every_step_of_the_close_once_in_the_hosts_order(self):
+        whole = full_steps()
+        cases = {
+            "one step only": [step("database")],
+            "one step three times": [step("group notice", "nothing to do")] * 3,
+            "one missing": whole[:-1],
+            "one twice and one missing": whole[:-1] + [whole[0]],
+            "one twice on top": whole + [whole[-1]],
+            "out of order": [whole[1], whole[0], *whole[2:]],
+        }
+        for name, steps in cases.items():
+            with self.subTest(name):
+                answer = self.parse(0, self.full(steps=steps))
+                self.assertEqual((answer.outcome, answer.code, answer.permanent), ("failed", "unreadable_answer", False))
+        without = self.full()
+        del without["failed_step"]
+        self.assertNotEqual(self.parse(0, without).outcome, "closed", "an answer that does not say whether a step failed")
+
+    def test_only_a_code_the_host_can_send_is_kept_and_any_other_is_one_fixed_word(self):
+        for sent in ("Dana", "9725551234567", "exception:Dana", "Alsace_Christmas", "exception:"):
+            with self.subTest(sent):
+                refused = self.parse(2, {"ok": False, "error": "refused", "reason": sent})
+                self.assertEqual((refused.outcome, refused.code, refused.permanent), ("refused", "unrecognised", False))
+                early = self.parse(1, {"ok": False, "error": "failed", "code": sent})
+                self.assertEqual(early.code, "unrecognised")
+                failed = self.parse(1, self.full(ok=False, failed_step="database", steps=[step("database", "failed", sent)]))
+                self.assertEqual((failed.code, failed.steps[0]["code"]), ("unrecognised", "unrecognised"))
+                self.assertNotIn(sent, repr(refused) + repr(early) + repr(failed))
+        for sent in ("request_not_valid", "exception:RuntimeError", "exception:CalledProcessError", "no_token_file",
+                     "host_probe_failed", "infra_not_gone", "exception"):
+            with self.subTest(sent):
+                self.assertEqual(self.parse(2, {"ok": False, "error": "refused", "reason": sent}).code, sent)
+
+    def test_the_known_codes_are_the_ones_the_hosts_own_source_sends(self):
+        found, unread = host_codes(ROOT / "scripts" / "trip-teardown-host.py", ROOT / "scripts" / "trip_teardown.py")
+        self.assertEqual(unread, [], "a code made in a way this test cannot read: give it a literal, or teach the test")
+        self.assertEqual(sorted(found - td.HOST_CODES), [], "the host sends these and the worker would store them as unrecognised")
+        self.assertEqual(sorted(td.HOST_CODES - found), [], "the worker lists codes the host does not send")
+
+    def test_a_refusal_no_later_run_can_change_is_permanent(self):
+        permanent = {"trip_not_marked", "not_owner", "not_confirmed", "trip_mismatch", "profile_protected", "slug_taken",
+                     "unsafe_profile", "unsafe_slug", "unsafe_trip_id"}
+        self.assertEqual(sorted(permanent - td.HOST_CODES), [])
+        for reason in sorted(td.HOST_CODES):
+            with self.subTest(reason):
+                answered = self.parse(2, {"ok": False, "error": "refused", "reason": reason})
+                self.assertEqual((answered.code, answered.permanent), (reason, reason in permanent))
 
     def test_anything_short_of_that_is_not_closed(self):
         cases = {
@@ -153,12 +209,13 @@ class ParseAnswer(unittest.TestCase):
 
     def test_the_three_answers_and_no_answer(self):
         failed = self.parse(1, self.full(ok=False, failed_step="database", steps=[step("database", "failed", "exception:RuntimeError")]))
-        self.assertEqual((failed.outcome, failed.failed_step, failed.code, len(failed.steps)), ("failed", "database", "exception:RuntimeError", 1))
+        self.assertEqual((failed.outcome, failed.failed_step, failed.code, len(failed.steps)),
+                         ("failed", "database", "exception:RuntimeError", 1))
         early = self.parse(1, {"ok": False, "error": "failed", "code": "exception:OSError"})
         self.assertEqual((early.outcome, early.code, early.steps), ("failed", "exception:OSError", []))
         refused = self.parse(2, {"ok": False, "error": "refused", "reason": "already_running"})
         self.assertEqual((refused.outcome, refused.code, refused.steps), ("refused", "already_running", []))
-        for status, body in ((255, b""), (0, b"junk"), (2, {"ok": False, "error": "refused", "reason": "A Name With Spaces"})):
+        for status, body in ((255, b""), (0, b"junk"), (2, {"ok": False, "error": "refused", "reason": None})):
             with self.subTest(status=status):
                 self.assertEqual(self.parse(status, body).outcome, "unreachable")
 
@@ -170,7 +227,8 @@ class ParseAnswer(unittest.TestCase):
         dirty = {"name": "database", "result": "done", "at": "2026-12-29T10:00:00+00:00", "code": "send failed: -1001",
                  "counts": {"bindings": 2, "slug": "japan-2026", "Bad Key": 1, "flag": True}, "slug": "japan-2026"}
         stored, = self.parse(0, self.full(steps=[dirty])).steps
-        self.assertEqual(stored, {"name": "database", "result": "done", "at": "2026-12-29T10:00:00+00:00", "counts": {"bindings": 2}})
+        self.assertEqual(stored, {"name": "database", "result": "done", "at": "2026-12-29T10:00:00+00:00", "counts": {"bindings": 2},
+                                  "code": "unrecognised"})
 
     def test_permanent_is_every_failed_step_saying_so(self):
         only = [step("backup", "failed", "slug_taken"), step("database"), step("profile", "failed", "slug_taken")]
@@ -179,6 +237,14 @@ class ParseAnswer(unittest.TestCase):
         self.assertFalse(self.parse(1, self.full(ok=False, failed_step="backup", steps=mixed)).permanent)
         self.assertTrue(self.parse(2, {"ok": False, "error": "refused", "reason": "profile_protected"}).permanent)
         self.assertFalse(self.parse(2, {"ok": False, "error": "refused", "reason": "already_running"}).permanent)
+
+    def test_every_exception_class_the_host_can_name_is_known(self):
+        sources = [ROOT / "scripts" / name for name in ("trip-teardown-host.py", "trip_teardown.py", "trip_container_client.py")]
+        sources += sorted((ROOT / "provisioning").glob("*.py"))
+        sources += sorted((ROOT / "control-plane" / "worker" / "control_plane_worker").glob("*.py"))
+        names = exception_classes(*sources)
+        self.assertIn("ProvisioningError", names)
+        self.assertEqual(sorted(n for n in names if not td.known_code(f"exception:{n}")), [])
 
     def test_the_step_names_and_result_words_are_the_teardowns_own(self):
         module = _teardown_module()
@@ -193,6 +259,7 @@ class TheSshTransport(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="trip-delete-settings-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         (self.tmp / "key").write_text("k")
+        (self.tmp / "key").chmod(0o600)
         (self.tmp / "known").write_text("h")
         self.settings = {"TRIP_TEARDOWN_SSH_HOST": "host.invalid", "TRIP_TEARDOWN_SSH_USER": "remover",
                          "TRIP_TEARDOWN_SSH_KEY": str(self.tmp / "key"), "TRIP_TEARDOWN_SSH_KNOWN_HOSTS": str(self.tmp / "known")}
@@ -234,6 +301,46 @@ class TheSshTransport(unittest.TestCase):
         self.assertNotIn("StrictHostKeyChecking=accept-new", argv)
         self.assertEqual(kwargs["input"], b'{"a":1}')
         self.assertGreater(kwargs["timeout"], 3600, "the host may wait an hour for the interviewer")
+
+    def argv(self) -> list:
+        send = td.transport_from_settings(self.settings)
+        calls = []
+        with mock.patch.object(td.subprocess, "run",
+                               lambda argv, **_k: calls.append(argv) or subprocess.CompletedProcess(argv, 0, b"", b"")):
+            send(b"{}")
+        return calls[0]
+
+    @unittest.skipUnless(shutil.which("ssh"), "needs the ssh client")
+    def test_a_dead_link_ends_in_minutes_and_the_machines_own_ssh_settings_are_not_read(self):
+        argv = self.argv()
+        self.assertEqual(argv[1:3], ["-F", "none"], "no configuration file, the machine's or the user's")
+        self.assertEqual(argv[-1], "remover@host.invalid")
+        effective = subprocess.run([argv[0], "-G", *argv[1:]], capture_output=True, text=True, timeout=30)
+        self.assertEqual(effective.returncode, 0, effective.stderr)
+        seen = dict(line.split(" ", 1) for line in effective.stdout.splitlines() if " " in line)
+        self.assertEqual((seen["serveraliveinterval"], seen["serveralivecountmax"]), ("30", "6"), "three minutes")
+        self.assertEqual(seen["userknownhostsfile"], str(self.tmp / "known"), "the pin")
+        self.assertEqual(seen["globalknownhostsfile"], "/dev/null", "and no other")
+        self.assertIn(seen["stricthostkeychecking"], ("true", "yes"))
+
+    def test_the_other_forced_command_channels_are_as_they_were(self):
+        argv = forced_command_argv("h", "u", "/k", 22, "/kh")
+        self.assertEqual(argv, ["ssh", "-i", "/k", "-p", "22", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                "-o", "IdentitiesOnly=yes", "-o", "UserKnownHostsFile=/kh", "-o", "StrictHostKeyChecking=yes", "u@h"])
+
+    def test_a_key_that_others_on_the_machine_can_read_refuses_at_start_naming_only_the_variable(self):
+        key = self.tmp / "key"
+        for mode in (0o640, 0o604, 0o644, 0o660, 0o601):
+            with self.subTest(mode=oct(mode)):
+                key.chmod(mode)
+                with self.assertRaises(ValueError) as ctx:
+                    td.transport_from_settings(self.settings)
+                self.assertIn("TRIP_TEARDOWN_SSH_KEY", str(ctx.exception))
+                self.assertNotIn(str(self.tmp), str(ctx.exception))
+        for mode in (0o600, 0o400):
+            with self.subTest(mode=oct(mode)):
+                key.chmod(mode)
+                self.assertIsNotNone(td.transport_from_settings(self.settings))
 
     def test_a_timeout_and_a_missing_ssh_are_unreachable_not_a_crash(self):
         send = td.transport_from_settings(self.settings)
@@ -292,6 +399,7 @@ class TheWorkerStarts(unittest.TestCase):
             secret, key, pin = Path(tmp) / "db", Path(tmp) / "key", Path(tmp) / "known_hosts"
             for path in (secret, key, pin):
                 path.write_text("postgres://unused.invalid/none")
+                path.chmod(0o600)
             env = {**_REQUIRED_BASE, "TRIP_ROUTING": "wildcard", "CONTROL_PLANE_DATABASE_URL_FILE": str(secret),
                    "CONTROL_PLANE_OPERATOR_CHAT_ID": "900000001",
                    **{name: value.format(key=key, pin=pin) for name, value in teardown.items()}}
@@ -503,7 +611,7 @@ class ClaimAndClose(DbCase):
         self.assertEqual((row["state"], row["lease_owner"], row["lease_expires_at"], row["next_attempt_at"]), ("closed", None, None, None))
         self.assertIsNotNone(row["closed_at"])
         self.assertEqual((row["purge_after"] - row["closed_at"]).total_seconds(), 7 * 24 * 3600)
-        self.assertEqual([s["name"] for s in row["steps"]], ["database", "profile"])
+        self.assertEqual([s["name"] for s in row["steps"]], list(td.STEP_NAMES))
         audit = self.conn.execute(
             "SELECT evidence FROM control_plane.audit_events WHERE target_ref = %s AND action = 'trip.deletion_closed'",
             (trip["trip_id"],)).fetchall()
@@ -529,13 +637,14 @@ class ClaimAndClose(DbCase):
         trip = self.make_trip()
         first = failed_answer(trip["request_id"], [step("group notice", sent=2, groups=2, failed=0),
                                                    step("database", "failed", "exception:RuntimeError")], "database")
-        second = closed_answer(trip["request_id"], [step("group notice", "nothing to do", already_sent=1), step("database")])
+        whole = full_steps(step("group notice", "nothing to do", already_sent=1), step("database"))
+        second = closed_answer(trip["request_id"], whole)
         sweep = self.sweep(FakeTransport(first, second))
         sweep.maybe_run()
         self.due_now(trip)
         sweep.maybe_run()
         self.assertEqual([(s["name"], s["result"]) for s in self.row(trip)["steps"]],
-                         [("group notice", "done"), ("database", "failed"), ("group notice", "nothing to do"), ("database", "done")])
+                         [("group notice", "done"), ("database", "failed")] + [(s["name"], s["result"]) for s in whole])
         self.assertEqual(self.row(trip)["state"], "closed")
 
 
@@ -596,6 +705,24 @@ class RetriesAndGivingUp(DbCase):
         self.assertEqual(self.sweep(transport).maybe_run()["outcome"], "gave_up")
         self.assertEqual((self.row(trip)["state"], self.row(trip)["attempts"], len(self.row(trip)["steps"])), ("close_failed", 1, 3))
 
+    def test_a_refusal_no_later_run_can_change_gives_up_at_the_first_one(self):
+        for reason in ("trip_not_marked", "not_owner", "not_confirmed"):
+            with self.subTest(reason):
+                self.conn.execute("TRUNCATE control_plane.trip_deletion_requests")
+                trip = self.make_trip()
+                transport = FakeTransport(refused_answer(reason))
+                self.assertEqual(self.sweep(transport).maybe_run()["outcome"], "gave_up")
+                row = self.row(trip)
+                self.assertEqual((row["state"], row["attempts"], row["next_attempt_at"], len(transport.sent)),
+                                 ("close_failed", 1, None, 1))
+
+    def test_a_word_the_host_never_sends_reaches_neither_the_row_nor_the_notice(self):
+        trip = self.make_trip(telegram="555000111")
+        self.sweep(FakeTransport(refused_answer("9725551234567")), max_attempts=1).maybe_run()
+        operator = self.notices(trip)[0]
+        self.assertEqual(operator["payload"]["safe_error_code"], "unrecognised")
+        self.assertNotIn("9725551234567", repr(self.row(trip)) + repr(self.notices(trip)))
+
     def test_a_host_that_is_busy_or_unreachable_is_retried_and_bounded(self):
         def unreachable(_request):
             raise td.TeardownUnreachable("timed out")
@@ -644,6 +771,89 @@ class RetriesAndGivingUp(DbCase):
             self.sweep(FakeTransport(refused_answer("profile_protected"))).maybe_run()
         self.assertEqual([n["recipient"] for n in self.notices(trip)], [self.OPERATOR])
         self.assertTrue(any("owner_not_told" in line for line in logs.output), logs.output)
+
+    # ── a chat the owner has since unlinked or replaced is not written to ─────
+
+    def link(self, trip: dict, chat_id: str, *, reason: str | None = None, scope: str = "trip", ago: int = 60,
+             on: dict | None = None) -> None:
+        """An organizer link of the owner's to `chat_id`, made on trip `on` (default: the trip itself); revoked for `reason`."""
+        self.conn.execute(
+            "INSERT INTO control_plane.telegram_organizer_trip_links(id, user_id, trip_id, telegram_subject_digest, "
+            "verified_via, binding_scope, created_at, revoked_at, revoked_reason) VALUES (%s, %s, %s, %s, 'enrollment_redemption', "
+            "%s, now() - make_interval(mins => %s + 1), CASE WHEN %s::text IS NULL THEN NULL ELSE now() - make_interval(mins => %s) END, %s)",
+            (f"otl_{secrets.token_hex(16)}", trip["user_id"], (on or trip)["trip_id"],
+             "sha256:" + hashlib.sha256(chat_id.encode()).hexdigest(), scope, ago, reason, ago, reason))
+        self.addCleanup(self.conn.execute, "DELETE FROM control_plane.telegram_organizer_trip_links WHERE user_id = %s",
+                        (trip["user_id"],))
+
+    def told(self, trip: dict) -> list:
+        self.sweep(FakeTransport(refused_answer("profile_protected"))).maybe_run()
+        return [n["recipient"] for n in self.notices(trip) if n["notification_type"] == "trip_deletion_failed"]
+
+    def test_the_interview_chat_the_owner_unlinked_or_replaced_is_skipped(self):
+        for reason in ("owner_unlinked", "main_telegram_replaced"):
+            with self.subTest(reason):
+                self.conn.execute("TRUNCATE control_plane.trip_deletion_requests")
+                trip = self.make_trip()
+                self.interview_in(trip, "700000001")
+                self.link(trip, "700000001", reason=reason)
+                with self.assertLogs("control_plane_worker", level="WARNING") as logs:
+                    self.assertEqual(self.told(trip), [])
+                self.assertTrue(any("owner_not_told" in line for line in logs.output), logs.output)
+
+    def test_an_account_wide_link_revoked_on_another_trip_closes_the_chat_for_this_one(self):
+        for reason in ("owner_unlinked", "main_telegram_replaced"):
+            with self.subTest(reason):
+                self.conn.execute("TRUNCATE control_plane.trip_deletion_requests")
+                trip = self.make_trip()
+                other = self.make_trip(request=False, marked=False)
+                self.interview_in(trip, "700000002")
+                self.link(trip, "700000002", reason=reason, scope="account", on=other)
+                self.assertEqual(self.told(trip), [])
+
+    def test_a_chat_taken_off_this_trip_stays_off_although_another_trips_account_link_is_live(self):
+        for reason in ("owner_unlinked", "main_telegram_replaced"):
+            with self.subTest(reason):
+                self.conn.execute("TRUNCATE control_plane.trip_deletion_requests")
+                trip = self.make_trip()
+                other = self.make_trip(request=False, marked=False)
+                self.interview_in(trip, "700000004")
+                self.link(trip, "700000004", reason=reason)
+                self.link(trip, "700000004", scope="account", on=other)
+                self.assertEqual(self.told(trip), [])
+
+    def test_the_sign_up_identity_that_was_replaced_is_skipped_too(self):
+        trip = self.make_trip(telegram="555000111")
+        self.link(trip, "555000111", reason="main_telegram_replaced", scope="account")
+        self.assertEqual(self.told(trip), [])
+
+    def test_another_chat_of_the_owners_that_was_not_revoked_is_told_instead(self):
+        trip = self.make_trip(telegram="555000111")
+        self.interview_in(trip, "700000003")
+        self.link(trip, "555000111", reason="main_telegram_replaced", scope="account")
+        self.assertEqual(self.told(trip), ["700000003"])
+
+    def test_a_chat_linked_again_after_an_unlink_is_told(self):
+        trip = self.make_trip()
+        self.interview_in(trip, "700000004")
+        self.link(trip, "700000004", reason="owner_unlinked", ago=120)
+        self.link(trip, "700000004")
+        self.assertEqual(self.told(trip), ["700000004"])
+
+    def test_the_links_the_close_itself_ended_do_not_silence_the_notice(self):
+        # The close ends every link of the trip (`membership_ended`) before a later step can fail.
+        trip = self.make_trip()
+        self.interview_in(trip, "700000005")
+        self.link(trip, "700000005", reason="owner_unlinked", ago=600)
+        self.link(trip, "700000005", reason="membership_ended", ago=1)
+        self.assertEqual(self.told(trip), ["700000005"])
+
+    def test_an_unlink_of_one_other_trip_only_does_not_close_the_chat_for_this_one(self):
+        trip = self.make_trip()
+        other = self.make_trip(request=False, marked=False)
+        self.interview_in(trip, "700000006")
+        self.link(trip, "700000006", reason="owner_unlinked", scope="trip", on=other)
+        self.assertEqual(self.told(trip), ["700000006"])
 
     def test_no_operator_chat_is_said_loudly_not_dropped_quietly(self):
         trip = self.make_trip()
@@ -805,6 +1015,10 @@ class NeverWhileABuildMayRun(DbCase):
 
     def test_a_rollout_in_progress_holds_it_back_too(self):
         self.assertEqual(td.ROLLOUT_STALE_SECONDS, _rollout_module().STALE_RUNNING_SECONDS)
+        spec = importlib.util.spec_from_file_location("trip_teardown_host_for_the_worker_test", HOST_SCRIPT)
+        host = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(host)
+        self.assertEqual(getattr(host, "ROLLOUT_STALE_SECONDS", None), td.ROLLOUT_STALE_SECONDS)
         trip = self.make_trip()
         release_id = hex_id("rls")
         trip["release_id"] = release_id
@@ -1030,6 +1244,7 @@ class AgainstTheRealForcedCommand(DbCase):
         self.addCleanup(self.telegram.close)
         (self.tmp / "token").write_text("1234567:" + "A" * 35)
         (self.tmp / "key").write_text("not a key")
+        (self.tmp / "key").chmod(0o600)
         (self.tmp / "known_hosts").write_text("not a pin")
         self.log = self.tmp / "commands.log"
         self.log.write_text("")

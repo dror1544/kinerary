@@ -45,7 +45,7 @@ STEP_ORDER = (
     ("database", "profile", "the profile is deleted after the trip is retired"),
     ("profile", "confirm down", "the last step confirms nothing came back"),
 )
-DB_REVOKES = ("expire_codes", "revoke_group_tokens")
+DB_REVOKES = ("expire_codes", "revoke_group_tokens", "revoke_site_invites")
 DB_AFTER = ("close_sessions", "close_whatsapp", "close_all_bindings", "clear_runtime_route", "rename_slug")
 
 
@@ -222,6 +222,7 @@ class WhatRuns(unittest.TestCase):
             markers = [
                 ("expire_codes", "UPDATE control_plane.chat_binding_codes SET state = 'expired'"),
                 ("revoke_group_tokens", "UPDATE control_plane.telegram_group_binding_tokens SET expires_at = now()"),
+                ("revoke_site_invites", "UPDATE control_plane.site_invites SET state = 'revoked'"),
                 ("close_sessions", "UPDATE control_plane.intake_sessions SET expired_at = now()"),
                 ("close_whatsapp", "AND platform = 'whatsapp'"),
                 ("close_all_bindings", "UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'trip_destroyed', transport_address = NULL, phone_last4 = NULL"),

@@ -12,6 +12,7 @@ import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { FakeNotificationAdapter } from "../src/adapters/notification.js";
 import { dispatchPendingTripNotifications } from "../src/outbox-dispatcher.js";
+import { sha256 } from "../src/portal.js";
 import { restoreFromArchive } from "../src/trip-clear.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import { call, evidence, makeApp, mkCast, sessionWith, switchOn, type TestApp } from "./support/trip-delete-fixture.js";
@@ -147,5 +148,141 @@ describe("a removed trip", { skip: SKIP }, () => {
     assert.doesNotMatch(sent["555000111"]!, /tdr_|trip_|infra/, "the owner is told no identifier and no step");
     assert.match(sent["555000222"]!, /אלזס/);
     assert.match(sent["555000222"]!, /המחיקה|מחיקת/);
+  });
+});
+
+describe("a removed trip's site invites", { skip: SKIP }, () => {
+  let pool: pg.Pool;
+  let app: TestApp;
+  const TITLE = "Alsace Christmas", INVITEE = "Grandma Ruth";
+  /** Runs while the mint route asks the site about the username: after its membership check, before its insert. */
+  let whileTheSiteIsAsked: () => Promise<void> = async () => {};
+  let provisioned = 0;
+  before(async () => {
+    pool = await freshDatabase();
+    app = makeApp(pool, { now: new Date() }, {
+      participantExists: async () => { await whileTheSiteIsAsked(); return true; },
+      provisionParticipant: async () => { provisioned += 1; },
+    }).app;
+  });
+  after(async () => { await app.close(); await pool.end(); });
+
+  const mark = (tripId: string, db: pg.Pool | pg.PoolClient = pool) =>
+    db.query("UPDATE control_plane.trips SET deletion_requested_at = now() WHERE id = $1", [tripId]);
+  const retire = (tripId: string, db: pg.Pool | pg.PoolClient = pool) =>
+    db.query("UPDATE control_plane.trips SET slug = 'retired-' || slug || '-20261229' WHERE id = $1", [tripId]);
+  const count = async (table: string, tripId: string) =>
+    (await pool.query(`SELECT count(*)::int AS n FROM control_plane.${table} WHERE trip_id = $1`, [tripId])).rows[0].n as number;
+
+  async function invite(tripId: string, createdBy: string, state = "unused", expiresIn = "7 days") {
+    const token = `inv-${hex(24)}`, id = `invite_${hex()}`;
+    await pool.query(
+      `INSERT INTO control_plane.site_invites(id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now() + $8::interval)`,
+      [id, tripId, createdBy, INVITEE, `ruth-${hex(3)}`, sha256(token), state, expiresIn]);
+    return { id, token };
+  }
+  const inspect = (token: string) => call(app, null, "POST", "/v1/site-invites/inspect", { token });
+  const redeem = (token: string) => call(app, null, "POST", "/v1/site-invites/redeem", { token, method: "password", password: "a-long-password" });
+  const mint = async (userId: string, tripId: string) =>
+    call(app, await sessionWith(pool, userId, "password"), "POST", `/v1/trips/${tripId}/site-invites`, { displayName: INVITEE, runtimeUsername: `ruth-${hex(3)}` });
+  const answer = (r: { statusCode: number; json: () => unknown }) => [r.statusCode, r.json()];
+  const NOT_FOUND = [404, { error: "NOT_FOUND" }];
+  const saysNothing = (body: string) => { assert.doesNotMatch(body, new RegExp(TITLE)); assert.doesNotMatch(body, new RegExp(INVITEE)); assert.doesNotMatch(body, /ruth-/); };
+
+  async function removed() {
+    const cast = await mkCast(pool);
+    const unused = await invite(cast.tripId, cast.ownerId);
+    const revoked = await invite(cast.tripId, cast.ownerId, "revoked");
+    const expired = await invite(cast.tripId, cast.ownerId, "unused", "-1 minute");
+    await mark(cast.tripId);
+    await retire(cast.tripId);
+    return { cast, unused, revoked, expired };
+  }
+
+  for (const which of ["unused", "revoked", "expired"] as const) {
+    test(`inspecting and redeeming a removed trip's ${which} invite answers as an unknown token does`, async () => {
+      const made = await removed();
+      const users = async () => (await pool.query("SELECT count(*)::int AS n FROM control_plane.users")).rows[0].n as number;
+      const before = { users: await users(), members: await count("trip_memberships", made.cast.tripId), provisioned };
+      for (const [name, ask] of [["inspect", inspect], ["redeem", redeem]] as const) {
+        const got = await ask(made[which].token);
+        const unknown = await ask(`inv-${hex(24)}`);
+        evidence(`POST /v1/site-invites/${name}, removed trip, ${which} invite`, got);
+        evidence(`POST /v1/site-invites/${name}, a token that was never issued`, unknown);
+        assert.deepEqual(answer(got), NOT_FOUND);
+        assert.equal(got.body, unknown.body);
+        saysNothing(got.body);
+        assert.equal(got.headers["set-cookie"], undefined);
+      }
+      assert.deepEqual({ users: await users(), members: await count("trip_memberships", made.cast.tripId), provisioned }, before, "nothing was made");
+      assert.equal(await count("web_password_credentials", made.cast.tripId), 0);
+    });
+  }
+
+  test("a new invite for a removed trip answers as for a trip that is not the caller's", async () => {
+    const { cast } = await removed();
+    const before = await count("site_invites", cast.tripId);
+    const got = await mint(cast.ownerId, cast.tripId);
+    const unknown = await mint(cast.strangerId, cast.tripId);
+    evidence("owner POST /v1/trips/:id/site-invites, removed trip", got);
+    assert.deepEqual(answer(got), NOT_FOUND);
+    assert.equal(got.body, unknown.body);
+    assert.equal(await count("site_invites", cast.tripId), before);
+  });
+
+  test("a trip asked to be removed but still up takes no new invite, and the ones it has still work", async () => {
+    const cast = await mkCast(pool);
+    const earlier = await invite(cast.tripId, cast.ownerId);
+    await mark(cast.tripId);
+    const got = await mint(cast.ownerId, cast.tripId);
+    evidence("owner POST /v1/trips/:id/site-invites, removal asked for", got);
+    assert.deepEqual(answer(got), [409, { error: "DELETION_REQUESTED" }]);
+    assert.equal(await count("site_invites", cast.tripId), 1);
+    assert.equal((await inspect(earlier.token)).statusCode, 200, "the site is still up");
+    assert.equal((await redeem(earlier.token)).statusCode, 200);
+  });
+
+  test("a removal asked for while a new invite is being made leaves no invite", async () => {
+    const cast = await mkCast(pool);
+    whileTheSiteIsAsked = async () => { await mark(cast.tripId); };
+    try {
+      const got = await mint(cast.ownerId, cast.tripId);
+      assert.deepEqual(answer(got), [409, { error: "DELETION_REQUESTED" }]);
+      assert.equal(await count("site_invites", cast.tripId), 0);
+    } finally { whileTheSiteIsAsked = async () => {}; }
+  });
+
+  test("a redemption that waits for the close is answered as unknown, not as already used", async () => {
+    const cast = await mkCast(pool);
+    const waiting = await invite(cast.tripId, cast.ownerId);
+    await mark(cast.tripId);
+    const close = await pool.connect();
+    try {
+      // What the host's database step does, held open: the invite revoked and the slug retired in one transaction.
+      await close.query("BEGIN");
+      await close.query("UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now() WHERE trip_id = $1 AND state = 'unused'", [cast.tripId]);
+      await retire(cast.tripId, close);
+      const pending = redeem(waiting.token).then((r) => r);
+      for (let i = 0; ; i += 1) {
+        const n = (await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n;
+        if (n > 0) break;
+        assert.ok(i < 200, "the redemption never waited on the close, so this proved nothing");
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await close.query("COMMIT");
+      const got = await pending;
+      evidence("POST /v1/site-invites/redeem, the trip removed while it waited", got);
+      assert.deepEqual(answer(got), NOT_FOUND);
+      saysNothing(got.body);
+    } finally { close.release(); }
+    assert.equal(await count("trip_memberships", cast.tripId), 3);
+  });
+
+  test("an operator's cleared trip (retired, no mark) keeps its invites as before", async () => {
+    const cast = await mkCast(pool);
+    const kept = await invite(cast.tripId, cast.ownerId);
+    await retire(cast.tripId);
+    assert.equal((await inspect(kept.token)).statusCode, 200);
   });
 });

@@ -20,9 +20,11 @@ believed beyond its shape. Like the other forced commands (trip-container-host.s
         running now;
       * it was made by this trip's OWNER (an active owner membership with dashboard access);
       * the trip carries the deletion mark (so nothing starts building it), and no provision job is in any state but a
-        finished one (succeeded, failed, cancelled): a state this command does not know counts as a build in flight.
+        finished one (succeeded, failed, cancelled): a state this command does not know counts as a build in flight;
+      * no rollout of the trip is running (a `running` trip_rollouts row younger than the rollout's own limit): a later run
+        finds it closed.
   - The request is asked about AGAIN before every step (still claimed by the same worker, lease live, in its state,
-    confirmed, owner's, marked, no build): a run that outlives its lease, or whose request was put on hold, stops with the
+    confirmed, owner's, marked, no build, no rollout): a run that outlives its lease, or whose request was put on hold, stops with the
     code `request_not_valid` before the next step. One run per trip at a time on this host (a non-blocking file lock): a
     second is refused `already_running`. What a step is about to remove (the container, the deploy directory, the profile)
     is checked to be this trip's immediately before, not only at the start. The operator's `teardown-trip.py --execute` takes
@@ -94,6 +96,10 @@ REQUIRED_ENV = {
 }
 
 FULL_SIGN_INS = ("password", "google")
+
+#: A `running` rollout younger than this is one that may still be deploying the trip, and holds a close back. The figure is
+#: scripts/trip-rollout.py's STALE_RUNNING_SECONDS and the worker's ROLLOUT_STALE_SECONDS; a test holds the three equal.
+ROLLOUT_STALE_SECONDS = 4 * 3600
 
 
 class Refusal(Exception):
@@ -183,7 +189,10 @@ def fetch_request(td, request_id: str) -> dict | None:
                   WHERE t.id = q.trip_id AND t.deletion_requested_at IS NOT NULL) AS trip_marked,
          EXISTS (SELECT 1 FROM control_plane.jobs j
                   WHERE j.trip_id = q.trip_id AND j.job_type = 'provision'
-                    AND j.state NOT IN ('succeeded', 'failed', 'cancelled')) AS build_active
+                    AND j.state NOT IN ('succeeded', 'failed', 'cancelled')) AS build_active,
+         EXISTS (SELECT 1 FROM control_plane.trip_rollouts o
+                  WHERE o.trip_id = q.trip_id AND o.result = 'running'
+                    AND o.started_at >= now() - make_interval(secs => {ROLLOUT_STALE_SECONDS})) AS rollout_active
     FROM control_plane.trip_deletion_requests q WHERE q.id = '{request_id}') r""")
     return json.loads(raw) if raw else None
 
@@ -214,6 +223,8 @@ def verify(row: dict | None, request: dict) -> str | None:
         return "trip_not_marked"
     if row.get("build_active") is not False:
         return "build_active"
+    if row.get("rollout_active") is not False:
+        return "rollout_active"
     return None
 
 

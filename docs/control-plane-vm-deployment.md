@@ -1011,7 +1011,8 @@ With the `trip_delete` switch on for a trip, its owner can ask on the dashboard 
 row in `control_plane.trip_deletion_requests`; the worker runs it through the forced command
 `scripts/trip-teardown-host.py` (install: the script's own header). The worker needs `TRIP_TEARDOWN_SSH_HOST`,
 `_USER`, `_KEY` and `_KNOWN_HOSTS` (`vm.env.example`), with the key and the pin mounted into its container; no compose
-overlay mounts them yet. Unset, a request stays `requested` and the worker says `trip deletion: OFF` at start. Design and
+overlay mounts them yet. The key file must give group and others no permission (0600, as for the other mounted
+keys): the worker refuses to start otherwise. Unset, a request stays `requested` and the worker says `trip deletion: OFF` at start. Design and
 states: `docs/specs/sprint-10/x-trip-delete.md`.
 
 A request in state `close_failed` was given up on (the operator notice names it, the step and the code). Its trip stays

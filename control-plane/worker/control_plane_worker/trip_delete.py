@@ -13,7 +13,11 @@ list is the only memory the next run has of what left no trace of its own (above
 
 WHAT ENDS IT. Success: `closed`, with `closed_at` and `purge_after` seven days later. Anything else is tried again with
 a growing wait, at most MAX_ATTEMPTS runs, then `close_failed` with one notice to the operator and one to the owner, on
-Telegram only. An answer that says it cannot work (another trip holds the slug, a protected profile) ends it at once.
+Telegram only, and never to a chat the owner unlinked or replaced. An answer no later run can change (PERMANENT_CODES)
+ends it at once.
+
+ONLY THE HOST'S OWN WORDS ARE KEPT. A code is stored and shown when it is one the forced command can send (HOST_CODES,
+held to the host's source by a test); anything else becomes `unrecognised`.
 
 NEVER WHILE A BUILD MAY RUN. The deletion mark stops new builds (the worker's claim, the API's plan and approval
 paths). A job cancelled or failed while a worker was running it can leave that worker deploying, with no heartbeat any
@@ -22,17 +26,21 @@ without using an attempt.
 
 NOT CONFIGURED IS OFF, AND SAYS SO. TRIP_TEARDOWN_SSH_HOST, _USER, _KEY and _KNOWN_HOSTS have no default: with none
 set the sweep claims nothing and the worker says so at start; with some set the worker refuses to start. The known_hosts
-pin is required, because this channel removes trips.
+pin is required, because this channel removes trips. For the same reason its ssh reads no configuration and no global
+known_hosts of the machine it runs on, gives a dead link up within minutes, and refuses a key that group or others can
+open.
 
 Keep memories ('archive', 'restore') is not this slice: such a request is never claimed.
 """
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import os
 import re
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -72,12 +80,48 @@ COMMAND_TIMEOUT_SECONDS = 3 * 3600
 CANCELLED_BUILD_WINDOW_SECONDS = 4 * ProvisionerWorker.LEASE_SECONDS
 #: scripts/trip-rollout.py's STALE_RUNNING_SECONDS: past it a `running` rollout is one that died. A test holds them equal.
 ROLLOUT_STALE_SECONDS = 4 * 3600
-#: Reasons no later run can change.
-PERMANENT_CODES = frozenset({"slug_taken", "profile_protected"})
+#: Reasons no later run can change: what they are about is fixed in the request, its owner or the trip's own name. A
+#: database, a host's settings or a version that can be put right later is not one of them.
+PERMANENT_CODES = frozenset({"slug_taken", "profile_protected", "trip_not_marked", "not_owner", "not_confirmed",
+                             "trip_mismatch", "unsafe_profile", "unsafe_slug", "unsafe_trip_id"})
+
+#: Every code the forced command and the teardown it runs can send. A test reads both sources and holds this to them.
+HOST_CODES = frozenset({
+    # the forced command: the request, this host, and the request's row
+    "bad_invocation", "bad_request", "env_unset", "env_malformed", "module_unavailable", "dependency_missing",
+    "phase_unknown", "phase_not_implemented", "request_not_found", "trip_mismatch", "choice_mismatch", "state_mismatch",
+    "not_claimed", "lease_expired", "not_confirmed", "not_owner", "trip_not_marked", "build_active", "rollout_active",
+    # the teardown: what it refuses
+    "already_running", "lock_unavailable", "no_such_trip", "state_refused", "bad_target", "unsafe_slug",
+    "unsafe_profile", "unsafe_trip_id", "profile_protected", "profile_shared", "slug_taken", "topology_missing",
+    "topology_mismatch", "topology_not_this_trip", "vmid_mismatch", "npm_foreign_host", "provisioner_unconfigured",
+    "container_host_unconfigured", "deploy_root_unrecognised", "document_store_overlap", "document_store_symlink",
+    "keep_container_not_applicable", "keep_needs_container", "kept_dir_exists",
+    # the teardown: how a step fails, and why a group got no line
+    "request_not_valid", "lease_lost", "pin_failed", "interviewer_restart_failed", "gateway_still_loaded",
+    "gateway_still_running", "supervisor_still_running", "profile_came_back", "bridge_still_up", "route_not_removed",
+    "infra_not_gone", "container_not_removed", "documents_not_removed", "no_sender", "send_failed", "no_token_file",
+    "token_unreadable", "token_malformed", "api_root_refused", "host_probe_failed", "exception",
+})
+#: `exception:<Class>`, for one the teardown did not expect: the class's name, only when it is one of these (Python's own,
+#: the ones this repository defines, and the libraries' the teardown calls).
+_EXCEPTION_NAMES = frozenset(
+    name for name, value in vars(builtins).items() if isinstance(value, type) and issubclass(value, BaseException)
+) | frozenset({
+    "BindingRefused", "BridgeProbeError", "ClientConfigError", "CompanionRelayUnenrolled", "GatewayHostError", "LeaseLost",
+    "ModelReadRefused", "ProbeFailed", "ProvisioningError", "Refusal", "Refused", "ReleaseNotVerified", "ReleaseSourceError",
+    "RouteHostError", "SenderUnavailable", "TeardownUnreachable", "TripContainerError", "TripContainerRefused",
+    "TripContainerUnreachable", "TripImageMissing", "TripRetired", "TripStoreError", "UnsafeCleanupError",
+    "VerificationFailed", "_LockBusy", "_LockLost",
+    "BadStatusLine", "CalledProcessError", "HTTPError", "IncompleteRead", "InvalidURL", "JSONDecodeError",
+    "ParserError", "ReadError", "RemoteDisconnected", "SSLCertVerificationError", "SSLError", "ScannerError",
+    "SubprocessError", "TarError", "TimeoutExpired", "URLError", "YAMLError", "gaierror",
+})
+#: What any other word is stored and shown as.
+UNRECOGNISED = "unrecognised"
 
 SETTINGS = ("TRIP_TEARDOWN_SSH_HOST", "TRIP_TEARDOWN_SSH_USER", "TRIP_TEARDOWN_SSH_KEY", "TRIP_TEARDOWN_SSH_KNOWN_HOSTS")
 
-_CODE = re.compile(r"[A-Za-z0-9_:]{1,80}")
 _COUNT_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _AT = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{5,32}")
 
@@ -91,9 +135,16 @@ class TeardownUnreachable(RuntimeError):
 # ── the channel ───────────────────────────────────────────────────────────────
 
 def ssh_teardown_transport(host: str, user: str, key_path: str, known_hosts: str) -> Transport:
-    """One JSON object on stdin to the forced command; (exit status, stdout) back. The argv is the fixed one every
-    forced-command request uses. stderr is not read: the host's log lines are for the host's log."""
-    argv = forced_command_argv(host, user, key_path, 22, known_hosts)
+    """One JSON object on stdin to the forced command; (exit status, stdout) back. stderr is not read: the host's log
+    lines are for the host's log.
+
+    The argv is the one every forced-command request uses, made stricter for this channel alone, because it removes trips:
+    no ssh_config (`-F none`), no global known_hosts beside the pin, and keepalives, so a link that died is given up in
+    about three minutes rather than at COMMAND_TIMEOUT_SECONDS. A command that is only slow is not affected: the server
+    answers keepalives whatever it is running."""
+    shared = forced_command_argv(host, user, key_path, 22, known_hosts)
+    argv = [shared[0], "-F", "none", *shared[1:-1], "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", shared[-1]]
 
     def send(payload: bytes) -> "tuple[int, bytes]":
         try:
@@ -109,7 +160,7 @@ def ssh_teardown_transport(host: str, user: str, key_path: str, known_hosts: str
 
 def transport_from_settings(settings: Mapping[str, str]) -> "Transport | None":
     """None when not one of SETTINGS is set. Raises ValueError, naming variables and never a value, when only some are,
-    or when the key or the pin is not a file."""
+    when the key or the pin is not a file, or when group or others can open the key."""
     values = {name: (settings.get(name) or "").strip() for name in SETTINGS}
     if not any(values.values()):
         return None
@@ -120,6 +171,9 @@ def transport_from_settings(settings: Mapping[str, str]) -> "Transport | None":
         values[name] = os.path.expanduser(values[name])
         if not os.path.isfile(values[name]):
             raise ValueError(f"{name} does not name a file this worker can see")
+    if stat.S_IMODE(os.stat(values["TRIP_TEARDOWN_SSH_KEY"]).st_mode) & 0o077:
+        raise ValueError("TRIP_TEARDOWN_SSH_KEY names a file that group or others can open; "
+                         "make it readable by the worker's own user only (mode 0600)")
     return ssh_teardown_transport(*(values[name] for name in SETTINGS))
 
 
@@ -139,8 +193,17 @@ class Answer:
 UNREACHABLE = Answer("unreachable", code="no_answer")
 
 
+def known_code(value: str) -> bool:
+    """Whether the forced command can send this word as a code."""
+    kind, colon, name = value.partition(":")
+    return name in _EXCEPTION_NAMES if colon and kind == "exception" else value in HOST_CODES
+
+
 def _code(value: Any) -> "str | None":
-    return value if isinstance(value, str) and _CODE.fullmatch(value) else None
+    """None when no code was sent; the word itself when it is one the host can send; else UNRECOGNISED."""
+    if not isinstance(value, str) or not value:
+        return None
+    return value if known_code(value) else UNRECOGNISED
 
 
 def _stored_step(entry: Any) -> "dict | None":
@@ -153,14 +216,16 @@ def _stored_step(entry: Any) -> "dict | None":
                  "counts": {k: v for k, v in counts.items() if _COUNT_KEY.fullmatch(str(k)) and type(v) is int}}
     if isinstance(entry.get("at"), str) and _AT.fullmatch(entry["at"]):
         out["at"] = entry["at"]
-    if _code(entry.get("code")):
-        out["code"] = entry["code"]
+    code = _code(entry.get("code"))
+    if code:
+        out["code"] = code
     return out
 
 
 def parse_answer(status: int, stdout: bytes, request_id: str) -> Answer:
     """The last non-empty stdout line, as one of the forced command's three answers. `closed` needs all of it: exit 0,
-    ok, this request and phase, no failed step, and at least one step with none failed or unreadable."""
+    ok, this request and phase, a failed_step that is null, and every step of the close, each once, in the host's order,
+    none failed."""
     lines = [line for line in (stdout or b"").decode("utf-8", "replace").splitlines() if line.strip()]
     try:
         body = json.loads(lines[-1]) if lines else None
@@ -180,7 +245,8 @@ def parse_answer(status: int, stdout: bytes, request_id: str) -> Answer:
         return UNREACHABLE
     steps = [stored for stored in map(_stored_step, raw) if stored]
     failed = [s for s in steps if s["result"] == "failed"]
-    if status == 0 and body["ok"] and body.get("failed_step") is None and not failed and len(steps) == len(raw):
+    if (status == 0 and body["ok"] and "failed_step" in body and body["failed_step"] is None and not failed
+            and len(raw) == len(STEP_NAMES) and tuple(s["name"] for s in steps) == STEP_NAMES):
         return Answer("closed", steps=steps)
     failed_step = body.get("failed_step") if body.get("failed_step") in STEP_NAMES else None
     codes = [s.get("code") or "failed" for s in failed]
@@ -195,6 +261,37 @@ def backoff_minutes(attempts: int) -> int:
 
 
 # ── the queue ─────────────────────────────────────────────────────────────────
+
+#: The owner's private chat for the give-up notice: the Telegram account they signed up with, else the one they ran this
+#: trip's interview in, newest first. A chat they took off is skipped. A live organizer link of this trip's own keeps a
+#: chat. Without one, it is skipped when the last of this trip's links ended because the owner unlinked or replaced it
+#: (as boundTelegramAccounts, control-plane/api/src/organizer-trips.ts, reads a trip); and when none of the links that
+#: cover this trip (its own, the account-wide ones, any ended by a replacement) is live and the last one ended that way.
+#: A link that ended with a membership, as the close's own link revoke does, is not one the owner took off.
+_OWNER_CHAT_SQL = """
+    SELECT c.chat
+      FROM (SELECT ui.provider_subject_id AS chat, 0 AS source, NULL::timestamptz AS seen
+              FROM control_plane.user_identities ui
+             WHERE ui.user_id = %(user)s AND ui.provider = 'telegram'
+            UNION ALL
+            SELECT s.telegram_chat_id, 1, s.updated_at FROM control_plane.intake_sessions s
+             WHERE s.trip_id = %(trip)s AND s.user_id = %(user)s) c
+           CROSS JOIN LATERAL (
+             SELECT bool_or(l.revoked_at IS NULL) FILTER (WHERE l.trip_id = %(trip)s) AS live_here,
+                    (array_agg(l.revoked_reason ORDER BY l.revoked_at DESC)
+                       FILTER (WHERE l.trip_id = %(trip)s AND l.revoked_at IS NOT NULL))[1] AS ended_here,
+                    bool_or(l.revoked_at IS NULL) AS live,
+                    (array_agg(l.revoked_reason ORDER BY l.revoked_at DESC) FILTER (WHERE l.revoked_at IS NOT NULL))[1] AS ended
+               FROM control_plane.telegram_organizer_trip_links l
+              WHERE l.user_id = %(user)s
+                AND l.telegram_subject_digest = 'sha256:' || encode(sha256(convert_to(c.chat, 'UTF8')), 'hex')
+                AND (l.trip_id = %(trip)s OR l.binding_scope = 'account' OR l.revoked_reason = 'main_telegram_replaced')) k
+     WHERE c.chat ~ '^[0-9]{1,20}$'
+       AND (k.live_here IS TRUE
+            OR (COALESCE(k.ended_here, '') NOT IN ('owner_unlinked', 'main_telegram_replaced')
+                AND (k.live IS TRUE OR COALESCE(k.ended, '') NOT IN ('owner_unlinked', 'main_telegram_replaced'))))
+     ORDER BY c.source, c.seen DESC NULLS LAST
+     LIMIT 1"""
 
 #: A build that may still be running for this request's trip. Shared by the claim and by the line that says why a
 #: request is waiting, so the two cannot disagree.
@@ -411,21 +508,17 @@ class TripDeleteSweep:
         else:
             logger.error(f"trip_delete.operator_not_told request={request_id} reason=no CONTROL_PLANE_OPERATOR_CHAT_ID")
 
+        whose = {"user": claimed["requested_by"], "trip": trip_id}
         owner = conn.execute(
             """SELECT t.title, t.destination_label,
-                      (SELECT ui.provider_subject_id FROM control_plane.user_identities ui
-                        WHERE ui.user_id = %(user)s AND ui.provider = 'telegram' AND ui.provider_subject_id ~ '^[0-9]{1,20}$'
-                        LIMIT 1) AS identity_chat,
-                      (SELECT s.telegram_chat_id FROM control_plane.intake_sessions s
-                        WHERE s.trip_id = t.id AND s.user_id = %(user)s AND s.telegram_chat_id ~ '^[0-9]{1,20}$'
-                        ORDER BY s.updated_at DESC LIMIT 1) AS interview_chat,
                       (SELECT iv.language FROM control_plane.intake_versions iv
                         WHERE iv.trip_id = t.id ORDER BY iv.version DESC LIMIT 1) AS language
-                 FROM control_plane.trips t WHERE t.id = %(trip)s""",
-            {"user": claimed["requested_by"], "trip": trip_id}).fetchone()
-        chat = owner and (owner["identity_chat"] or owner["interview_chat"])
+                 FROM control_plane.trips t WHERE t.id = %(trip)s""", whose).fetchone()
+        found = owner and conn.execute(_OWNER_CHAT_SQL, whose).fetchone()
+        chat = found and found["chat"]
         if not chat:
-            logger.warning(f"trip_delete.owner_not_told request={request_id} reason=no Telegram chat known for the owner")
+            logger.warning(f"trip_delete.owner_not_told request={request_id} "
+                           "reason=no Telegram chat known for the owner that they have not unlinked or replaced")
             return
         payload = {"trip_title": owner["title"] or owner["destination_label"] or ""}
         if owner["language"]:

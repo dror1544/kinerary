@@ -518,8 +518,10 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
 As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the points the text above left open):
 
 - **The channel** is `TRIP_TEARDOWN_SSH_HOST`, `_USER`, `_KEY` and `_KNOWN_HOSTS`. All four or none: with none the
-  sweep claims nothing and the worker says so at start; with some, or a key or pin that is not a file, the worker
-  refuses to start. There is no default and no trust-on-first-use.
+  sweep claims nothing and the worker says so at start; with some, with a key or pin that is not a file, or with a
+  key that group or others can open, the worker refuses to start. There is no default and no trust-on-first-use. This
+  channel's ssh reads no ssh_config and no global known_hosts of the machine, and gives a dead link up after about
+  three minutes of unanswered keepalives. The other forced-command channels are as they were.
 - **What is claimed:** `remove_all` and `delete_draft` only, in `requested`, or in `closing` with no live lease and
   `next_attempt_at` due. Keep memories waits for S4. The claim is committed before the command is sent, the lease is
   5 minutes renewed every 30 seconds, and each run has its own lease owner. The sweep does not read the `trip_delete`
@@ -529,16 +531,27 @@ As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the poi
   (four job leases: the heartbeat stops when the job leaves `leased`, and the deploy runs on); or a
   `trip-rollout.py` rollout `running` and under four hours old. The rollout command refuses a marked trip, and so does
   `reconcile_companion`; the gateway reconcile stops its companion (`TEARDOWN`).
+- **A rollout and a request cannot pass each other.** The rollout writes its `running` row, before any step, only for
+  a trip that is not marked, and under a lock on the trip's row that the request's own lock conflicts with. So a
+  request made first stops the rollout, and a rollout recorded first is what the claim above waits for. The forced
+  command reads the same rows: while one is under four hours old it refuses `rollout_active` at the start, and one that
+  appears while it runs stops it before the next step (`request_not_valid`). Both are tried again.
 - **Attempts:** at most 8 runs, counted at the claim, so a run that takes its worker down is counted too. The waits
-  are 5, 10, 20, 40, then 60 minutes. A refusal or failure that no later run can change (`slug_taken` on every failed
-  step, `profile_protected`) ends it at once.
+  are 5, 10, 20, 40, then 60 minutes. A refusal, or a failure on every failed step, that no later run can change ends
+  it at once: `slug_taken`, `profile_protected`, `trip_not_marked`, `not_owner`, `not_confirmed`, `trip_mismatch`,
+  `unsafe_profile`, `unsafe_slug`, `unsafe_trip_id`.
+- **Codes:** only a code the forced command can send is stored or shown; any other word becomes `unrecognised`. A test
+  holds the worker's list to the host's source.
 - **Giving up** sets the state `close_failed` (new), which nothing claims. One `operator_trip_deletion_failed` notice
   (ids, step, code) and one `trip_deletion_failed` message to the owner are queued: the owner's verified Telegram
-  identity, else the Telegram chat the owner's own interview was held in, else nobody (logged `owner_not_told`).
-  Never WhatsApp.
+  identity, else the Telegram chat the owner's own interview was held in, else nobody (logged `owner_not_told`). A
+  chat whose organizer link the owner unlinked or replaced is skipped. Never WhatsApp.
   An operator sends it round again by setting the row back to `requested` (`docs/control-plane-vm-deployment.md`).
-- **Success** is exit 0, `ok`, this request, and every step done or nothing to do: `closed`, `closed_at`, and
-  `purge_after` seven days later, with a `trip.deletion_closed` audit row.
+- **Success** is exit 0, `ok`, this request, and every step of the close listed once each, in the host's order, done
+  or nothing to do: `closed`, `closed_at`, and `purge_after` seven days later, with a `trip.deletion_closed` audit row.
+- **Site invites:** the database step revokes the trip's unused ones and keeps every row (both callers of the
+  teardown). A marked trip takes no new invite (`DELETION_REQUESTED`); the ones it has keep working while its site is
+  up. For a removed trip, making, inspecting and redeeming an invite answer as for an unknown one.
 - **A removed trip** (marked and its slug retired) is not in `GET /v1/trips` and its trip password signs nobody in.
   The owner's "being removed" row is S5's; `GET /v1/trips/:id` is unchanged.
 - **A name is not given to another trip** while a trip that held it has a request with no `closed_at`.

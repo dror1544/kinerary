@@ -86,11 +86,12 @@ is no longer `available` (it was withdrawn from new builds, not from the trips t
 prompt. Any other release that is not `available` is refused.
 
 A `trip_rollouts` row is written as `running` before the first step acts and
-closed `ok` or `failed` (with the NAME of the failed step). Once the site step
-has succeeded the trip's row says it runs the target release and keeps the
-release it ran before (the way back); a failed site step moves neither. A
-rollback is the same command naming the previous release. Trips run one at a
-time and the first failure stops the rest. Nothing here asks the organizer to
+closed `ok` or `failed` (with the NAME of the failed step). It is written only
+for a trip that is not marked for deletion, under a lock on the trip's row.
+Once the site step has succeeded the trip's row says it runs the target release
+and keeps the release it ran before (the way back); a failed site step moves
+neither. A rollback is the same command naming the previous release. Trips run
+one at a time and the first failure stops the rest. Nothing here asks the organizer to
 approve, notifies anyone, or moves a trip's lifecycle: it is not a provision.
 
 NOTHING DEPLOYMENT-SPECIFIC IS DEFAULTED HERE (hard rule 6). A thin wrapper in
@@ -1067,14 +1068,23 @@ SELECT row_to_json(x) FROM (
 FEATURES_VERDICT = re.compile(
     r"^FEATURES ([a-z0-9][a-z0-9-]{0,62}) nonce=([a-f0-9]{32}) block=(sha256:[a-f0-9]{64}) rest_before=(sha256:[a-f0-9]{64}) rest_after=(sha256:[a-f0-9]{64})$")
 
+# The row that says "a rollout is running", and the last word on the owner's removal request: it is written only for a trip
+# that is not marked for deletion. The trip's row is locked first. The request locks that row while it marks the trip, so
+# this waits for a request in progress and the INSERT, a later statement, reads what it committed; and a request that comes
+# after waits for this COMMIT and then finds the row. No step runs unless this prints 'opened'.
 OPEN_ROLLOUT_SQL = """
 BEGIN;
+SET LOCAL lock_timeout = '10s';
+SELECT 1 FROM control_plane.trips WHERE id = :'trip_id' FOR SHARE;
 UPDATE control_plane.trip_rollouts
    SET result = 'failed', failed_step = 'abandoned', finished_at = now()
  WHERE trip_id = :'trip_id' AND result = 'running'
    AND started_at < now() - make_interval(secs => %d);
 INSERT INTO control_plane.trip_rollouts(id, trip_id, from_release_id, to_release_id, steps, result, actor, plan_digest)
-VALUES (:'id', :'trip_id', NULLIF(:'from_release', ''), :'to_release', :'steps'::jsonb, 'running', :'actor', :'digest');
+SELECT :'id', t.id, NULLIF(:'from_release', ''), :'to_release', :'steps'::jsonb, 'running', :'actor', :'digest'
+  FROM control_plane.trips t
+ WHERE t.id = :'trip_id' AND (to_jsonb(t)->>'deletion_requested_at') IS NULL
+RETURNING 'opened';
 COMMIT;
 """ % STALE_RUNNING_SECONDS
 
@@ -1839,13 +1849,19 @@ class Executor:
         steps = [s for s in self.steps]
         actor = "cli:" + re.sub(r"[^A-Za-z0-9_.-]", "_", getpass.getuser())[:60]
         try:
-            self.db.run(OPEN_ROLLOUT_SQL, id=rollout["id"], trip_id=trip.row["id"], from_release=trip.current or "",
-                        to_release=self.release["id"], steps=json.dumps(steps), actor=actor, digest=self.plan_digest)
+            opened = self.db.run(OPEN_ROLLOUT_SQL, id=rollout["id"], trip_id=trip.row["id"], from_release=trip.current or "",
+                                 to_release=self.release["id"], steps=json.dumps(steps), actor=actor, digest=self.plan_digest)
         except DbError as exc:
             if "trip_rollouts_one_running_idx" in str(exc):
                 say(f"  REFUSED  {slug}: another rollout of this trip is still running; no step ran")
                 return False
+            if "lock timeout" in str(exc):
+                say(f"  REFUSED  {slug}: the trip is being changed by something else right now; no step ran. Run it again")
+                return False
             raise
+        if "opened" not in opened.split():
+            say(f"  REFUSED  {slug} is marked for deletion: its owner asked for it to be removed; no step ran")
+            return False
         current_step = ""
         try:
             for step in steps:
