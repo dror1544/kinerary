@@ -65,9 +65,10 @@ describe("boundary review round 1 (database)", { skip: SKIP }, () => {
     await shadowSettled();
     return followIdentityForTrip(pool, tripId, { kind: "ok", senders }, { siteReader: readerOf(senders, roster), memory });
   };
-  const redeem = async (tripId: string, createdBy: string, username: string, by: string, state = "redeemed") => pool.query(
+  /** `agoMs`: when the invite was redeemed (round 2: a removed account's mapping counts as its own only if the site mapped the number AFTER it joined). */
+  const redeem = async (tripId: string, createdBy: string, username: string, by: string, state = "redeemed", agoMs = 0) => pool.query(
     `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
-     VALUES ($1, $2, $3, 'x', $4, $5, $7, now() + interval '1 day', $6, now())`, [`invite_${hex(10)}`, tripId, createdBy, username, `sha256:${hex(32)}`, by, state]);
+     VALUES ($1, $2, $3, 'x', $4, $5, $7, now() + interval '1 day', $6, now() - ($8 || ' milliseconds')::interval)`, [`invite_${hex(10)}`, tripId, createdBy, username, `sha256:${hex(32)}`, by, state, String(agoMs)]);
   const who = async (tripId: string, key: string) => {
     const r = await resolveIdentity(pool, tripId, "whatsapp", key);
     return r.kind === "found" ? r.identity.username : r.kind === "none" ? "none" : r.kind;
@@ -233,7 +234,7 @@ describe("boundary review round 1 (database)", { skip: SKIP }, () => {
     const setup = async () => {
       const { tripId, ownerId } = await world();
       const a = await mkUser(pool, "Original Noa"); await mkMember(pool, tripId, a, "member");
-      await redeem(tripId, ownerId, "noa", a);
+      await redeem(tripId, ownerId, "noa", a, "redeemed", 72 * 3600e3); // joined three days ago, before the site's mapping (a day old in these tests)
       return { tripId, ownerId, a };
     };
 

@@ -66,7 +66,7 @@ import { HttpTripPhotoGateway } from "../relay/trip-photo-gateway.js";
 import { httpSenderSite, type SiteSender, type SiteSenderRead } from "../relay/whatsapp/identity-claim.js";
 import { fetchTripRoster } from "../people.js";
 import { SINGLE_IDENTITY_SWITCH, type DecidedBy } from "./resolve.js";
-import { NO_REMOVALS, readRemovalFacts, siteNameStands, type RemovalFacts } from "./removal.js";
+import { NO_REMOVALS, readRemovalFacts, removedAccountOf, siteNameStands, type RemovalFacts } from "./removal.js";
 import {
   clearLink, identityLockKey, ignoreSender, mergePresence, setAccountLink, setIdentity, setTimeouts,
   type PresenceMerge, type WriteOptions, type WriteOutcome,
@@ -330,10 +330,22 @@ export function planBackfill(input: PlanInput): Plan {
     ops.push({ step: "site", kind: "siteRelease", channel: row.channel, key: row.key, at: when });
     existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: "site", decidedAt: when });
   };
+  /**
+   * A row the SITE decided and nobody has decided over since: the site's own copy (`siteOwned`) or what its release of one leaves (nameless, decided by
+   * the site, no provenance, not ignored). The site's CURRENT word is the truth for it, whatever a link here says (a link is dated when it was made, which
+   * is older than the release: it can never outrank the site's newer decision, and used to be the only claim made for the number).
+   */
+  const siteMade = (row: ExistingRow | undefined): row is ExistingRow =>
+    row !== undefined && row.channel === "whatsapp" && row.decidedBy === "site" && row.state !== "ignored" && !cleared.has(slot(row.channel, row.key))
+    && (row.via === "site_assignment" ? row.username !== null : row.via === null && row.username === null);
   for (const row of [...existing.values()]) {
     if (!siteOwned(row)) continue;
     const S = site.get(row.key);
-    if (!S || S.ignored || S.username === row.username) continue;
+    if (!S || S.ignored) continue;
+    // The site still names the row's traveller. A row the PREVIOUS release copied AFTER that traveller was removed (a name handed to somebody else since)
+    // is the same row as any other the site made: the name has to stand (R2-2) for the site's word to be its owner's. It is checked here as well as at
+    // the claim because a row that already names the traveller is never claimed again.
+    if (S.username === row.username) { if (!siteNameStands(S.username!, at(S.assignedAt), removal, row.accountUserId)) releaseSiteRow(row); continue; }
     if (S.username === null) { releaseSiteRow(row); continue; }
     if (roster === null) continue;
     if (!(rosterName(S.username) !== undefined && siteNameStands(S.username, at(S.assignedAt), removal, row.accountUserId))) releaseSiteRow(row);
@@ -366,7 +378,11 @@ export function planBackfill(input: PlanInput): Plan {
       // Ignored (here or on the site) beats any link: the new table's rule, a known difference from the old resolver (see the module comment).
       if (channel === "whatsapp") {
         const when = later(P?.lastSeenAt, at(S?.lastSeen), at(S?.firstSeen), L?.createdAt);
-        if (P?.state === "ignored") ignoredBy.set(key, { by: P.ignoredBy === "site" ? "site" : "organizer", at: new Date((when ?? now).getTime() + 1) });
+        // The old path SUSPENDS a linked sender the site moved or unassigned by marking its presence ignored by the site (N2), while the site itself does
+        // not ignore it. For a row the site made, that suspension is not a decision to hide the number: the site's own list names a traveller for it, and
+        // that (the later word) is claimed below, the same as when no link stood. Without this a moved linked number stayed nameless for good (B3).
+        const suspendedByFollow = P?.state === "ignored" && P.ignoredBy === "site" && S !== undefined && !S.ignored && S.username !== null && siteMade(E);
+        if (P?.state === "ignored" && !suspendedByFollow) ignoredBy.set(key, { by: P.ignoredBy === "site" ? "site" : "organizer", at: new Date((when ?? now).getTime() + 1) });
         else if (S?.ignored) ignoredBy.set(key, { by: "site", at: new Date((when ?? now).getTime() + 1) });
         if (ignoredBy.has(key)) { if (L) counts[linkStep].skipped += 1; continue; }
       }
@@ -386,20 +402,29 @@ export function planBackfill(input: PlanInput): Plan {
         // its own list, which still names the removed member's username for whoever holds it now. The sender gets the same nameless organizer-decided ignored
         // row a removal leaves (dated at the removal, so a later decision on the site still lifts it), and the mirror carries it.
         if (!L && (E === undefined || (E.username === null && E.decidedBy === null && E.state !== "ignored" && E.accountUserId === null))) {
-          // The removed account is kept when the traces name exactly one (a revoked invite's redeemer), so that person coming back lifts it like any removal's row.
-          const accounts = removal.removedBy.get(siteOk);
-          ignoredBy.set(key, { by: "organizer", at: removal.removedAt.get(siteOk) ?? now, removedAccount: accounts !== undefined && accounts.size === 1 ? [...accounts][0]! : null });
+          // The removed account is kept ONLY when it can be said to own this number (`removedAccountOf`: the one removed account of the name, and the site
+          // mapped the number after it joined), so that person coming back lifts it like any removal's row. A guess at whose number it is would hand the
+          // number to whoever comes back first (boundary review round 2, B1).
+          ignoredBy.set(key, { by: "organizer", at: removal.removedAt.get(siteOk) ?? now, removedAccount: removedAccountOf(siteOk, siteAssignedAt, removal) });
         }
         siteOk = null;
       }
 
-      if (L) {
+      // B3: a row the SITE made, or that its release left nameless, follows the site's current valid name even when a link names a traveller here: the
+      // link is dated when it was made, the site's decision is the later one (see `siteMade`). A link of a person's own (a dashboard code) is on a row the
+      // site did not make, and is not touched.
+      const siteSettles = L !== undefined && L.username !== null && siteOk !== null && siteMade(E) && E.username !== siteOk;
+      if (L && !siteSettles) {
         if (L.username === null) {
           // The owner's own "me" link (an account, no traveller): never given a traveller by a guess, and never in conflict with a site name.
           if (channel === "whatsapp" && L.accountUserId !== null) meLinks.push(L); else counts[linkStep].skipped += 1;
           continue;
         }
-        if (siteOk !== null && siteOk !== L.username) { contest(channel, key, "site"); continue; }
+        if (siteOk !== null && siteOk !== L.username) {
+          // The row the site made already names what the site says: the link disagrees with the site, and the site is the later word (settled, not contested).
+          if (siteMade(E) && E.username === siteOk) counts.site.unchanged += 1; else contest(channel, key, "site");
+          continue;
+        }
         claims.set(slot(channel, key), {
           channel, key, username: L.username, via: L.via, decidedBy: DECIDED_BY_VIA[L.via] ?? "system", at: L.createdAt, seenAt: L.createdAt,
           displayName: L.displayName, accountUserId: L.accountUserId, step: linkStep, fromSite: false,
@@ -420,6 +445,8 @@ export function planBackfill(input: PlanInput): Plan {
         // R2-1: the site now says WHEN it decided (`assignedAt`). A decision strictly later than the organizer's here is the later organizer decision
         // and wins (it is dated by the site's own time, so a re-run writes the same value); an older one, or one with no time, does not. The same
         // person returning after a removal (the row is the removal's, and its account now holds the name) is allowed too, dated by the run.
+        // The site's own release left the row nameless (decided by the site): its next word is dated after that, whatever second the site stamps.
+        if (E && E.state !== "ignored" && E.username === null && E.decidedBy === "site" && E.decidedAt) claimAt = new Date(Math.max(now.getTime(), E.decidedAt.getTime() + 1));
         if (E && E.username === null && E.decidedBy === "organizer") {
           const laterOnSite = siteAssignedAt !== null && E.decidedAt !== null && siteAssignedAt.getTime() > E.decidedAt.getTime();
           const returned = E.accountUserId !== null && removal.removedAt.has(siteOk) && removal.holders.get(siteOk) === E.accountUserId && E.decidedAt !== null && now.getTime() > E.decidedAt.getTime();

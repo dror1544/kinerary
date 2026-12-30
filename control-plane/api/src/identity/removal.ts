@@ -10,7 +10,9 @@
  * THE FIX, in two halves. (1) `removeMember` leaves a NAMELESS organizer-decided row behind for each Telegram / WhatsApp sender of the removed
  * person (`clearForRemoval`, write.ts), so the sender resolves to nobody and a self-claim cannot undo it (a decision of a higher rank holds). (2) THIS
  * RULE, for the sender with no row to leave behind (the site alone knew the number) and for the row above: a site assignment counts only if it is LATER
- * than the removal of the username it names, or the person who now holds the username is the very account that was removed (they came back).
+ * than the removal of the username it names, or the person who now holds the username is the very account that was removed (they came back). "The
+ * account that was removed" is the removal row's own account, or, for a number only the site knew, the one removed account of the name when the site
+ * mapped the number after that account joined (`removedAccountOf`); a name's removal trace is not evidence about a NUMBER, so anything less is refused.
  * The site's own time (`assignedAt`, served since this PR) is what makes "later" decidable: a site that serves none cannot be told from an old mapping,
  * so a removed name stays refused until it does (fail safe: nobody is credited on a guess).
  *
@@ -32,15 +34,16 @@ export interface RemovalFacts {
   removedAt: ReadonlyMap<string, Date | null>;
   /**
    * username -> the accounts whose removal left a trace on the name (the account of a revoked invite, or of a redeemed one whose membership ended;
-   * the record `removeMember` keeps has no account, so a name with only that trace has none). If the name's holder is one of them, the very person
-   * who was removed holds it again.
+   * the record `removeMember` keeps has no account, so a name with only that trace has none), each with when it FIRST redeemed an invite for the name
+   * (null when that is not known). It is evidence about the NAME, never about a number: see `removedAccountOf`, the one place it is read, for when it
+   * may be taken as "this account's number".
    */
-  removedBy: ReadonlyMap<string, ReadonlySet<string>>;
+  removedBy: ReadonlyMap<string, ReadonlyMap<string, Date | null>>;
   /** username -> the control-plane account that holds the name NOW: a redeemed invite or the trip password's own record, of an account with an ACTIVE membership. */
   holders: ReadonlyMap<string, string>;
 }
 
-export const NO_REMOVALS: RemovalFacts = Object.freeze({ removedAt: new Map<string, Date | null>(), removedBy: new Map<string, ReadonlySet<string>>(), holders: new Map<string, string>() });
+export const NO_REMOVALS: RemovalFacts = Object.freeze({ removedAt: new Map<string, Date | null>(), removedBy: new Map<string, ReadonlyMap<string, Date | null>>(), holders: new Map<string, string>() });
 
 const instant = (value: Date | string | null | undefined): number | null => {
   if (value === null || value === undefined) return null;
@@ -49,11 +52,33 @@ const instant = (value: Date | string | null | undefined): number | null => {
 };
 
 /**
+ * The ONE removed account that can be said to own a number the site maps to `username`, or null.
+ *
+ * The traces say who was removed from the NAME. A number is not a name: the site's mapping was made at `assignedAt`, about whoever's number it was
+ * then, and a name is handed on (removed, redeemed by somebody else, removed, redeemed again). So the name's removal evidence points at the number's
+ * owner only when it can point at nobody else:
+ *   - exactly ONE account has a removal trace on the name (two removed people held it: the number may be either's, or a third's), and
+ *   - the site's mapping is LATER than that account first redeemed the name (a mapping older than that cannot be about the account that redeemed it
+ *     afterwards: the number belonged to whoever held the name before; a person with only a trip PASSWORD leaves no account on the name at all,
+ *     which is exactly the holder a mapping like that is about).
+ * Anything else is refused: no account is named, and only an organizer or a later site decision lifts it (fail safe; the cost is that the same
+ * person back after a mapping that predates their invite waits for the organizer).
+ */
+export function removedAccountOf(username: string, assignedAt: Date | string | null | undefined, facts: RemovalFacts): string | null {
+  const accounts = facts.removedBy.get(username);
+  if (accounts === undefined || accounts.size !== 1) return null;
+  const [account, joined] = [...accounts][0]!;
+  const joinedAt = instant(joined);
+  const decided = instant(assignedAt);
+  return joinedAt !== null && decided !== null && decided > joinedAt ? account : null;
+}
+
+/**
  * Does the site's naming of `username` for a sender stand, given the removals of this trip?
  *   no trace of a removal for the name        -> yes (nothing to guard).
  *   the site's decision is strictly LATER     -> yes (an organizer decided after the person was removed), when the removal's time is known.
- *   the name's holder IS a removed account   -> yes (the row's own removed account, or an account whose removal left a trace on the name: the same
- *                                                  person was invited back and redeemed it).
+ *   the name's holder IS a removed account   -> yes: the row's own removed account (`removedAccount`: the removal's row for THIS number kept it), or
+ *                                                  the one account that can be said to own the number (`removedAccountOf`): the same person came back.
  *   anything else, including no time at all   -> no.
  * Strictly later, so a time equal to the removal's is not a decision made after it.
  */
@@ -69,7 +94,7 @@ export function siteNameStands(
   if (removed !== null && decided !== null && decided > removed) return true;
   const holder = facts.holders.get(username);
   if (holder === undefined) return false;
-  return holder === removedAccount || facts.removedBy.get(username)?.has(holder) === true;
+  return holder === removedAccount || holder === removedAccountOf(username, assignedAt, facts);
 }
 
 /**
@@ -80,22 +105,29 @@ export function siteNameStands(
 export async function readRemovalFacts(db: Queryable, tripId: string, usernames: readonly string[]): Promise<RemovalFacts> {
   const names = [...new Set(usernames.filter((name) => typeof name === "string" && name.length > 0))];
   if (names.length === 0) return NO_REMOVALS;
-  const removed = await db.query<{ runtime_username: string; removed_at: Date | null; removed_by: string | null }>(
-    `SELECT runtime_username, removed_at, NULL::text AS removed_by FROM control_plane.trip_removed_usernames WHERE trip_id = $1 AND runtime_username = ANY($2::text[])
+  const removed = await db.query<{ runtime_username: string; removed_at: Date | null; removed_by: string | null; joined_at: Date | null }>(
+    `SELECT runtime_username, removed_at, NULL::text AS removed_by, NULL::timestamptz AS joined_at FROM control_plane.trip_removed_usernames WHERE trip_id = $1 AND runtime_username = ANY($2::text[])
      UNION ALL
-     SELECT runtime_username, updated_at, redeemed_by FROM control_plane.site_invites
+     SELECT runtime_username, updated_at, redeemed_by, redeemed_at FROM control_plane.site_invites
       WHERE trip_id = $1 AND runtime_username = ANY($2::text[]) AND state = 'revoked' AND redeemed_by IS NOT NULL
      UNION ALL
-     SELECT i.runtime_username, NULL::timestamptz, i.redeemed_by FROM control_plane.site_invites i
+     SELECT i.runtime_username, NULL::timestamptz, i.redeemed_by, i.redeemed_at FROM control_plane.site_invites i
        JOIN control_plane.trip_memberships m ON m.trip_id = i.trip_id AND m.user_id = i.redeemed_by AND m.status = 'revoked'
       WHERE i.trip_id = $1 AND i.runtime_username = ANY($2::text[]) AND i.state = 'redeemed' AND i.redeemed_by IS NOT NULL`,
     [tripId, names],
   );
   if (removed.rows.length === 0) return NO_REMOVALS;
   const removedAt = new Map<string, Date | null>();
-  const removedBy = new Map<string, Set<string>>();
+  const removedBy = new Map<string, Map<string, Date | null>>();
   for (const row of removed.rows) {
-    if (row.removed_by !== null) removedBy.set(row.runtime_username, (removedBy.get(row.runtime_username) ?? new Set<string>()).add(row.removed_by));
+    if (row.removed_by !== null) {
+      // The EARLIEST time the account redeemed the name (an unknown time stays unknown: it could be the earlier one).
+      const accounts = removedBy.get(row.runtime_username) ?? new Map<string, Date | null>();
+      const known = accounts.has(row.removed_by);
+      const held = accounts.get(row.removed_by) ?? null;
+      accounts.set(row.removed_by, !known ? row.joined_at : held === null || row.joined_at === null ? null : row.joined_at.getTime() < held.getTime() ? row.joined_at : held);
+      removedBy.set(row.runtime_username, accounts);
+    }
     // The LATEST removal of a name; a trace with no time makes the name's time unknown, whatever else is known (it could be the later one).
     if (!removedAt.has(row.runtime_username)) { removedAt.set(row.runtime_username, row.removed_at); continue; }
     const held = removedAt.get(row.runtime_username) ?? null;

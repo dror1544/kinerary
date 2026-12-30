@@ -112,7 +112,8 @@ export function siteFollowWork(
     if (sender.ignored) continue;
     const row = have.get(sender.ref);
     if (row && row.participant_username !== null && row.verified_via === "site_assignment" && row.decided_by === "site" && row.state !== "ignored") {
-      if (sender.username !== row.participant_username) out.push({ ref: sender.ref, username: sender.username, kind: "follow" });
+      // The site names someone else (or nobody), or the SAME traveller after a removal the name does not survive: either way the row follows (backfill 0b).
+      if (sender.username !== row.participant_username || !siteNameStands(sender.username, sender.assignedAt ?? null, removal, row.account_user_id ?? null)) out.push({ ref: sender.ref, username: sender.username, kind: "follow" });
       continue;
     }
     if (sender.username !== null && !siteNameStands(sender.username, sender.assignedAt ?? null, removal, row?.account_user_id ?? null)

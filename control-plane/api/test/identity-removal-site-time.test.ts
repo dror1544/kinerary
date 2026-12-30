@@ -15,7 +15,7 @@ import { after, before, describe, test } from "node:test";
 import type pg from "pg";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { backfillTripIdentities, type SiteReader } from "../src/identity/backfill.js";
-import { siteNameStands, type RemovalFacts } from "../src/identity/removal.js";
+import { removedAccountOf, siteNameStands, type RemovalFacts } from "../src/identity/removal.js";
 import { resolveIdentity } from "../src/identity/resolve.js";
 import { resetShadowCaches } from "../src/identity/shadow.js";
 import { followIdentityForTrip, siteAssignmentCandidates, type SiteFollowMemory } from "../src/identity/site-follow.js";
@@ -33,7 +33,12 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 describe("siteNameStands (pure)", () => {
   const T = Date.parse("2026-12-10T10:00:00.000Z");
-  const facts = (holder?: string, removedBy: string[] = []): RemovalFacts => ({ removedAt: new Map([["noa", new Date(T)]]), removedBy: new Map(removedBy.length ? [["noa", new Set(removedBy)]] : []), holders: new Map(holder ? [["noa", holder]] : []) });
+  /** `removedBy`: account -> when it first redeemed the name (default: a week before the removal). */
+  const facts = (holder?: string, removedBy: string[] = [], joined: number | null = T - 7 * 86400e3): RemovalFacts => ({
+    removedAt: new Map([["noa", new Date(T)]]),
+    removedBy: new Map(removedBy.length ? [["noa", new Map(removedBy.map((account) => [account, joined === null ? null : new Date(joined)] as const))]] : []),
+    holders: new Map(holder ? [["noa", holder]] : []),
+  });
   test("no removal record: it stands; a removal: only a strictly later site decision, or the very account holding the name again", () => {
     assert.equal(siteNameStands("gil", null, facts()), true, "no record for the name");
     assert.equal(siteNameStands("noa", iso(T + 1), facts()), true, "later");
@@ -46,6 +51,16 @@ describe("siteNameStands (pure)", () => {
     assert.equal(siteNameStands("noa", iso(T - 1), facts(), "user_a"), false, "nobody holds it");
     assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"])), true, "no row of its own, but a trace names the removed account and that account holds the name again");
     assert.equal(siteNameStands("noa", iso(T - 1), facts("user_b", ["user_a"])), false, "a trace names another account");
+    // Round 2 (B1): the trace is about the NAME; it points at the number's owner only when it can point at nobody else.
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_b", ["user_a", "user_b"])), false, "two removed accounts held the name: the number may be either's");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a", "user_b"])), false, "even for one of them");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"], T - 1)), false, "the site's mapping is not later than the account joined: not known to be its number");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"], T - 2)), true, "the mapping is later than it joined");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"], null)), false, "when it joined is not known: refused");
+    assert.equal(siteNameStands("noa", iso(T - 1), facts("user_a", ["user_a"], T - 1), "user_a"), true, "a row of the account's OWN (the removal's, kept its account) needs no such evidence");
+    assert.equal(removedAccountOf("noa", iso(T - 1), facts("user_a", ["user_a"], T - 2)), "user_a");
+    assert.equal(removedAccountOf("noa", iso(T - 1), facts("user_a", ["user_a", "user_b"])), null);
+    assert.equal(removedAccountOf("noa", iso(T - 1), facts()), null, "a name with only the record (no account), e.g. a trip password's removal: nobody to name");
   });
   test("siteAssignmentCandidates: a later site decision beats an organizer's Release; an older, an equal and a timeless one do not", () => {
     const k = wa();
