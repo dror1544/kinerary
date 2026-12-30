@@ -561,7 +561,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
 )`);
 // THE SITE'S READ-ONLY MIRROR OF THE CONTROL PLANE'S IDENTITY RECORD (single-message-identity project, PR 5; spec section 5). One row per
 // (channel, sender key): who the control plane says the sender is, as a roster username, with its times. Written ONLY by
-// `PUT /api/internal/control-plane/identities` (the exchange key, below), replaced whole each time; READ BY NOTHING YET (the consumers are PR 6).
+// `PUT /api/internal/control-plane/identities` (the exchange key, below), replaced whole each time; READ ONLY BY THE PHOTO ROUTE (`mirroredSenderDecision`,
+// PR 6a), and only while `single_identity` AND `single_identity_read` are on; the bot and the web chat read it in PR 6b.
 // The sender key is the raw channel id (a Telegram id, or the relay's keyed `wa_` / `webu_` hash): it never leaves this table, and no route
 // serves it. Additive, like `whatsapp_senders`: nothing here changes while the trip's `single_identity` switch is off.
 db.exec(`CREATE TABLE IF NOT EXISTS identity_mirror (
@@ -2501,7 +2502,10 @@ app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal,
 // dedicated key, this trip's id in the header or the body, the owner mapping). Nobody else can: not a member, not the agent key, not an
 // organizer's bearer. They are the SAME decisions as the organizer's Photo senders page, made by one function (`assignSenderToMember`),
 // keyed by the exchange key instead of an organizer session:
-//   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of eight fields, NEVER the phone number (AC-5)
+//   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of nine fields, NEVER the phone number (AC-5). The ninth,
+//                                      `assignedAt`, is when this sender's record here was last DECIDED (an organizer's assignment, Release or "not a member" on the
+//                                      Photo senders page, or the control plane's own PUT above: both stamp it), an ISO instant or null: it lets the
+//                                      control plane tell a decision made AFTER its own record from an older one
 //   PUT    .../whatsapp-senders/:ref   { tripId, username }  this sender IS this member: only where the member has no number and the
 //                                      sender no other member; re-credits earlier guest photos; creates the sender if the site never saw it
 //   DELETE .../whatsapp-senders/:ref   { tripId, username }  clear ONLY while the sender still names that member (Release, and the undo of a
@@ -2518,6 +2522,7 @@ const isoOrNull = (value) => {
 app.get('/api/internal/control-plane/whatsapp-senders', controlPlaneAuth.internal, whatsappIdentityOn, (_req, res) => {
   const members = new Set(activeMembers().map((m) => m.username));
   const rows = db.prepare(`SELECT s.sender_ref, s.name, s.username, s.ignored, s.first_seen, s.last_seen,
+      s.assigned_at,
       (SELECT MAX(p.uploaded_at) FROM photos p WHERE p.sender_ref = s.sender_ref) AS last_photo_at,
       (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref) AS photo_count
     FROM whatsapp_senders s ORDER BY s.last_seen DESC LIMIT 500`).all();
@@ -2533,6 +2538,9 @@ app.get('/api/internal/control-plane/whatsapp-senders', controlPlaneAuth.interna
       // An assignment to a member who has since been removed is not an assignment.
       username: r.username && members.has(r.username) ? r.username : null,
       ignored: r.ignored === 1,
+      // When an organizer last decided this sender (assigned, released, or marked "not a member"); null for a sender nobody decided about, and for
+      // an assignment made before the column was kept. The column holds the site's own `datetime('now')` (UTC) text; `isoOrNull` reads it as UTC.
+      assignedAt: isoOrNull(r.assigned_at),
     })),
   });
 });
@@ -2813,6 +2821,26 @@ app.post('/api/internal/control-plane/photo-notice', controlPlaneAuth.internal, 
   res.json({ ok: true });
 });
 
+// WHAT THE CONTROL PLANE'S MIRROR SAYS ABOUT ONE WHATSAPP SENDER, for the photo route (single-message-identity PR 6a; `identity_mirror` is written only
+// by the control plane's PUT, above). Returns null (use this site's own Photo senders list, as before) unless BOTH `single_identity` and
+// `single_identity_read` are exactly on AND the mirror holds a decision for the sender: an `ignored`/`left` row, a row naming a traveller, or a nameless
+// row an organizer or the site decided (a Release, a removal). An undecided sender, one the mirror does not hold, and a sender whose own list entry was
+// decided here AFTER the mirror was last pushed (an organizer's assignment the control plane has not followed yet) are the site's own list's. When it
+// answers, `username` is the traveller to credit (the row names one and is `seen`), else null: the photo is the guest's, whatever this site's list says.
+function mirroredSenderDecision(senderRef, siteRecord) {
+  if (!featureOn('single_identity') || !featureOn('single_identity_read')) return null;
+  let row;
+  try { row = db.prepare("SELECT username, state, decided_by, updated_at FROM identity_mirror WHERE channel = 'whatsapp' AND sender_key = ?").get(senderRef); } catch { return null; }
+  if (!row) return null;
+  const decided = row.decided_by === 'organizer' || row.decided_by === 'site' || row.decided_by === 'self' || row.decided_by === 'system';
+  if (!decided && row.username === null && row.state !== 'ignored' && row.state !== 'left') return null;
+  const pushed = Date.parse(row.updated_at);
+  const here = siteRecord && siteRecord.assigned_at ? Date.parse(isoOrNull(siteRecord.assigned_at) || '') : NaN;
+  if (!Number.isFinite(pushed) || (Number.isFinite(here) && here > pushed)) return null;
+  // A name is credited only from a row that says how and by whom it was decided (the control plane's resolver answers nobody for one that does not).
+  return { username: row.state === 'seen' && decided && typeof row.username === 'string' ? row.username : null };
+}
+
 app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
   const body = req.body || {};
   const mode = body.mode;
@@ -2866,15 +2894,25 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
       ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
       : null;
   // An organizer's earlier assignment of this WhatsApp sender credits the photo; the sender's record decides what is kept about them.
-  const senderRecord = senderRef ? db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(senderRef) : null;
+  const senderRecord = senderRef ? db.prepare('SELECT username, ignored, assigned_at FROM whatsapp_senders WHERE sender_ref = ?').get(senderRef) : null;
+  // THE CONTROL PLANE'S RECORD (single-message-identity PR 6a), only while `single_identity` AND `single_identity_read` are exactly on: a sender the
+  // mirror holds a DECISION for is credited as the mirror says, not by this site's older Photo senders list (which still maps a removed member's
+  // number to a username that may belong to somebody else by now). `null`: the old answer, below, unchanged.
+  const mirrored = senderRef ? mirroredSenderDecision(senderRef, senderRecord) : null;
   let credited = participant;
-  if (!credited && senderRecord && senderRecord.username) {
+  if (!credited && mirrored) {
+    if (mirrored.username) {
+      credited = db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(mirrored.username) || null;
+      if (credited && controlPlaneAuth.isSecondaryUsername(credited.username)) credited = null;
+    }
+  } else if (!credited && senderRecord && senderRecord.username) {
     credited = db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderRecord.username) || null;
     if (credited && controlPlaneAuth.isSecondaryUsername(credited.username)) credited = null;
   }
   // The member an organizer assigned has since been removed (or is no organizer-local name): the assignment lapses, and the sender waits
-  // for an organizer again instead of being stuck, hidden from the list, as the guest.
-  const lapsed = Boolean(senderRecord && senderRecord.username && !credited);
+  // for an organizer again instead of being stuck, hidden from the list, as the guest. (Not when the mirror decided: this site's own list is
+  // not what credited, and it is not rewritten from the control plane's answer.)
+  const lapsed = !mirrored && Boolean(senderRecord && senderRecord.username && !credited);
   if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;

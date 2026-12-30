@@ -24,6 +24,8 @@
 import type pg from "pg";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
 import { featureEnabled } from "./feature-switches.js";
+import { identityReadOn } from "./identity/read.js";
+import { SINGLE_IDENTITY_TELEGRAM_SEEN_SWITCH } from "./identity/write.js";
 import { IDENTITY_LINK_SWITCH } from "./relay/whatsapp/presence.js";
 import { structuredLog } from "./redaction.js";
 
@@ -194,6 +196,14 @@ export type WhatsAppPresence = "connected" | "unknown";
 /** What the relay saw of a person in the trip's WhatsApp group (x-whatsapp-identity-link): present only with the switch on. */
 export interface WhatsAppChatView { state: "seen" | "left" | "none"; at: string | null }
 
+/**
+ * ONE last seen per person (single-message-identity PR 6a), present only when the trip has `single_identity_read` on: the newest sign of life
+ * across the person's Telegram, WhatsApp and web-chat senders, the trip site (their last sign-in) and their photos. `via` is a channel WORD, never
+ * a sender id, a phone number or a chat id. `at` null: no sign of life is known.
+ */
+export type LastSeenVia = "telegram" | "whatsapp" | "web" | "site" | "photo";
+export interface LastSeenView { at: string | null; via: LastSeenVia | null }
+
 export interface PersonView {
   username: string;
   name: string;
@@ -203,6 +213,8 @@ export interface PersonView {
   telegram: TelegramPresence;
   whatsapp: WhatsAppPresence;
   whatsappChat?: WhatsAppChatView;
+  /** Only with `single_identity_read` on (and the record readable): absent otherwise, so the answer with the switch off is the one it always was. */
+  lastSeen?: LastSeenView;
 }
 export interface AccountView { name: string; role: string; site: { state: SiteState; at: string | null } }
 export interface PeopleView {
@@ -296,6 +308,41 @@ export async function buildPeopleView(
     }
   }
 
+  // ONE LAST SEEN (single_identity_read): the identity record's signs of life, by traveller. Absent (null) with the switch off, and on any failure to
+  // read it: the tile then carries no `lastSeen`, as before. A row counts only if it names a traveller with a known decider and, where it records an
+  // account, that account is still an active member (the resolver's own rules for "removed" and "unprovenanced"); an ignored sender is nobody.
+  let identitySigns: Map<string, Array<{ via: LastSeenVia; at: number }>> | null = null;
+  if (await identityReadOn(db, tripId, deps.emailAuthLog)) {
+    try {
+      // A Telegram row's times are SIGHTINGS only while `single_identity_telegram_seen` records them; without it the row's time is when the link was made
+      // (a claim is not a message), and the tile must not present that as the person being seen on Telegram.
+      const telegramSeen = await featureEnabled(db, tripId, SINGLE_IDENTITY_TELEGRAM_SEEN_SWITCH, deps.emailAuthLog);
+      const rows = await db.query<{ participant_username: string; channel: string; last_seen_at: Date; last_photo_at: Date | null }>(
+        `SELECT i.participant_username, i.channel, i.last_seen_at, i.last_photo_at
+           FROM control_plane.trip_identities i
+          WHERE i.trip_id = $1 AND i.participant_username IS NOT NULL AND i.state <> 'ignored'
+            AND i.verified_via IS NOT NULL AND i.decided_by IN ('organizer', 'self', 'system', 'site')
+            AND (i.account_user_id IS NULL OR EXISTS (SELECT 1 FROM control_plane.trip_memberships m
+                                                       WHERE m.trip_id = i.trip_id AND m.user_id = i.account_user_id AND m.status = 'active'))`,
+        [tripId],
+      );
+      identitySigns = new Map();
+      for (const row of rows.rows) {
+        const via: LastSeenVia | null = row.channel === "telegram" || row.channel === "whatsapp" || row.channel === "web" ? row.channel : null;
+        if (via === null || (via === "telegram" && !telegramSeen)) continue;
+        const list = identitySigns.get(row.participant_username) ?? [];
+        const seen = row.last_seen_at instanceof Date ? row.last_seen_at.getTime() : NaN;
+        const photo = row.last_photo_at instanceof Date ? row.last_photo_at.getTime() : NaN;
+        if (Number.isFinite(seen)) list.push({ via, at: seen });
+        if (Number.isFinite(photo)) list.push({ via: "photo", at: photo });
+        identitySigns.set(row.participant_username, list);
+      }
+    } catch (error) {
+      identitySigns = null;
+      (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_people.identity_read_failed", { safe_error_code: typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "UNKNOWN" }));
+    }
+  }
+
   const portalSeen = new Map<string, string | null>();
   for (const row of [...launches.rows, ...miniApp.rows]) portalSeen.set(row.user_id, later(portalSeen.get(row.user_id), row.at));
   const siteOfAccount = (userId: string): { state: SiteState; at: string | null } => {
@@ -375,9 +422,18 @@ export async function buildPeopleView(
     const at = later(person.lastLoginAt, userId ? portalSeen.get(userId) : null);
     const site: PersonView["site"] = at ? { state: "seen", at } : invited.has(person.username) ? { state: "invited", at: null } : { state: "none", at: null };
     const whatsapp: WhatsAppPresence = whatsappUsers.has(person.username) || (userId !== undefined && whatsappAccounts.has(userId)) || person.username === ownerRow ? "connected" : "unknown";
+    // The newest sign of life: the record's senders and photos, and the site (the roster's own last sign-in, or the portal's).
+    const lastSeen = (): LastSeenView => {
+      const signs = [...(identitySigns?.get(person.username) ?? [])];
+      const siteAt = site.at ? Date.parse(site.at) : NaN;
+      if (Number.isFinite(siteAt)) signs.push({ via: "site", at: siteAt });
+      const newest = signs.reduce<{ via: LastSeenVia; at: number } | null>((best, sign) => (best === null || sign.at > best.at ? sign : best), null);
+      return newest ? { at: new Date(newest.at).toISOString(), via: newest.via } : { at: null, via: null };
+    };
     return {
       username: person.username, name: person.name, role: person.role, family: person.family, site, telegram: telegram.get(person.username) ?? "unknown", whatsapp,
       ...(chatOn ? { whatsappChat: chatSeen.get(person.username) ?? { state: "none" as const, at: null } } : {}),
+      ...(identitySigns !== null ? { lastSeen: lastSeen() } : {}),
     };
   });
   const onTrip = new Set(roster.map((person) => userOf.get(person.username)).filter((id): id is string => Boolean(id)));

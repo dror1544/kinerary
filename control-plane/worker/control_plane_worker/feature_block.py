@@ -62,6 +62,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "chat_interactive_map",
     "single_identity",
     "single_identity_telegram_seen",
+    "single_identity_read",
     "web_chat_reply",
     "backpacker_trips",
     "web_chat_private",

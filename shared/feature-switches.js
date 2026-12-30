@@ -193,30 +193,46 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site']),
     memberVisible: true,
   }),
-  // One identity record for every message service (single-message-identity project, owner decisions 2026-12-16). When built, the
-  // control plane's `trip_identities` table answers "which sender is which traveller on this trip, and when were they last seen" for
-  // Telegram, WhatsApp and the web chat, and the bot, the photo saver and the People tile all read it. Built in steps: the name (PR 1), the
-  // resolver (PR 2), and now the SHADOW (PR 3): with the switch on, the old write sites also write the new table and the old resolvers are
-  // also compared against the new one, the difference logged by kind; the old answer is always the one used. NO CONSUMER READS THE NEW
-  // ANSWER YET, so turning it on changes what the bot, the photo saver and the People tile do not at all. RECORDED EXCEPTION to "a switch never widens visibility or permission", as
-  // `telegram_identity_link` and `whatsapp_identity_link` are: once built it gates a NEW WAY TO WRITE AN IDENTITY FACT (who a sender is
-  // on a trip); it will change no allow-list and no auth middleware, grant no sign-in, and send nothing to WhatsApp (owner rule
-  // 2026-12-09). OFF by default; staging trip first, then one real trip the owner names, never `--all`. Not member-visible: the name of
-  // an unreleased feature is itself withheld. An unknown or non-`true` value is off.
+  // One identity record for every message service (single-message-identity project, owner decisions 2026-12-16). The control plane's
+  // `trip_identities` table answers "which sender is which traveller on this trip, and when were they last seen" for Telegram, WhatsApp and
+  // the web chat. Built in steps: the name (PR 1), the resolver (PR 2), the SHADOW (PR 3: with the switch on, the old write sites also write the
+  // new table and the old resolvers are also compared against the new one, the difference logged by kind; the old answer is the one used), the
+  // backfill and the Telegram last seen (PR 4), the site's mirror (PR 5). THIS SWITCH ALONE STILL CHANGES NO ANSWER: what the bot, the photo saver
+  // and the People tile say is decided by `single_identity_read` below. RECORDED EXCEPTION to "a switch never widens visibility or permission", as
+  // `telegram_identity_link` and `whatsapp_identity_link` are: it gates a NEW WAY TO WRITE AN IDENTITY FACT (who a sender is on a trip); it
+  // changes no allow-list and no auth middleware, grants no sign-in, and sends nothing to WhatsApp (owner rule 2026-12-09). OFF by default;
+  // staging trip first, then one real trip the owner names, never `--all`. Not member-visible: the name of an unreleased feature is itself
+  // withheld. An unknown or non-`true` value is off.
   Object.freeze({
     name: 'single_identity',
-    summary: 'One identity record per sender across Telegram, WhatsApp and the web chat: the bot, the photo saver and the People tile read the same "who is who" and the same last seen',
+    summary: 'One identity record per sender across Telegram, WhatsApp and the web chat is kept alongside the older records and compared against them (what reads it is single_identity_read; off: nothing is written or read)',
     surfaces: Object.freeze(['relay', 'control_plane', 'site']),
     memberVisible: false,
   }),
   // The Telegram half of that record's last seen: with `single_identity` on, a Telegram message (private or group) is recorded as a
   // sighting, at most once every 10 minutes per sender, so the People tile can show a Telegram last seen for the first time. It is NEW
   // DATA COLLECTED ABOUT A PERSON (a time, never message text), so it has its own switch: a trip can have identity without it (owner
-  // decision 1, 2026-12-16). Needs `single_identity` as well. Same recorded exception and rollout as above.
+  // decision 1, 2026-12-16). Needs `single_identity` as well. The sighting is WRITTEN with this switch alone; the People tile SHOWS it only with
+  // `single_identity_read` on as well. Same recorded exception and rollout as above.
   Object.freeze({
     name: 'single_identity_telegram_seen',
     summary: 'With single_identity on: a Telegram message in the trip\'s chats is recorded as a sighting (a time, never message text, at most every 10 minutes per sender) so the People tile shows a Telegram last seen',
     surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
+  // The READ half of the identity record (single-message-identity PR 6a, owner's rollout step 4: flip reads per trip, dual-read first). Needs
+  // `single_identity` as well (the table is only kept while that is on). With it OFF every consumer answers exactly as before and the dual-read
+  // wrappers keep returning the old answer (the difference is logged). With it ON these consumers answer from `trip_identities` instead:
+  // the photo saver's "who sent this photo" (a known sender is filed under their trip name, on every channel), the trip site's photo route
+  // (a sender the control plane's mirror holds is credited as the mirror says, not by the site's own older Photo senders list), and the
+  // People tile's one last seen per person (newest sign of life on Telegram, WhatsApp, the web chat, the site and photos). A read that fails
+  // or cannot be told falls back to the OLD answer, never to a person. The bot's inbound line and the web chat's resolver are the next PR (6b)
+  // and are NOT read through this switch yet. It changes no allow-list and no auth middleware, grants no sign-in, and sends nothing to
+  // WhatsApp. Same recorded exception and rollout as above; OFF by default, one trip first, never `--all`. Not member-visible.
+  Object.freeze({
+    name: 'single_identity_read',
+    summary: 'With single_identity on: the photo saver, the site\'s photo credit and the People tile answer "who is this sender" and "last seen" from the one identity record (off: the older answers, as before)',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
     memberVisible: false,
   }),
   // Reply to a message in the trip chat (docs/specs/sprint-10/x-web-chat-private-conversations.md, slice S0, owner decision D-7, 2026-12-19):

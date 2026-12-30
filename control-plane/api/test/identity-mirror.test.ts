@@ -211,7 +211,7 @@ describe("the push and its schedule (database)", { skip: SKIP }, () => {
     assert.equal(calls[1]!.rows.length, 1);
   });
 
-  test("REMOVAL: the rows removeMember deleted leave the site's mirror at the next push (a removal goes through no writer, so only this push or the sweep clears them)", async () => {
+  test("REMOVAL: the rows removeMember ended stop naming their person in the site's mirror at the next push (a removal goes through no writer, so only this push or the sweep clears them)", async () => {
     const { tripId, ownerId } = await world();
     const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
     await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
@@ -224,7 +224,8 @@ describe("the push and its schedule (database)", { skip: SKIP }, () => {
     await identityMirrorSettled(pool);
     stop();
     assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0]!.rows.map((r) => r.username), ["noa"], "the removed member's row is not in what the site now holds");
+    assert.deepEqual(calls[0]!.rows.map((r) => r.username), [null, "noa"], "the removed member's row names nobody any more (R2-2: the nameless removal row stays, so the old number cannot be handed on)");
+    assert.deepEqual(calls[0]!.rows.filter((r) => r.username === null).map((r) => [r.state, r.decidedBy]), [["ignored", "organizer"]]);
   });
 
   test("REMOVAL with the switch OFF: the same removal pushes nothing", async () => {
@@ -296,7 +297,7 @@ describe("the push and its schedule (database)", { skip: SKIP }, () => {
       stopApi(); stopRelay();
       assert.equal(api.calls.length, 1, "pushed through the api's mirror");
       assert.equal(relay.calls.length, 0, "the relay's mirror is not involved");
-      assert.deepEqual(api.calls[0]!.rows.map((r) => r.username), ["noa"], "the removed member's row is gone from what the site is sent");
+      assert.deepEqual(api.calls[0]!.rows.map((r) => r.username), [null, "noa"], "the removed member's row names nobody in what the site is sent");
     } finally {
       await apiPool.end();
     }

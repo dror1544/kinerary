@@ -51,6 +51,13 @@ export interface SiteSender {
   photoCount: number;
   username: string | null;
   ignored: boolean;
+  /**
+   * When an organizer last decided this sender on the site (assigned, released, or marked "not a member"), an ISO instant. Null: nobody decided about
+   * it, or the site is from before it served the field (single-message-identity PR 6a, R2-1). Absent on a value built by a test: read as null.
+   * A later decision beats an older record of ours, and an older one does not (`identity/site-follow.ts`, `identity/backfill.ts`); with no time the
+   * old rule stands (the organizer's Release here is the later decision).
+   */
+  assignedAt?: string | null;
 }
 
 /** What the site said to an assign or an unassign of a WhatsApp sender. Never carries a number or an id. */
@@ -141,6 +148,7 @@ export function httpSenderSite(deps: { runtimeOrigin: string; runtimeExchangeKey
           photoCount: typeof row.photoCount === "number" && row.photoCount >= 0 ? Math.floor(row.photoCount) : 0,
           username: typeof row.username === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(row.username) ? row.username : null,
           ignored: row.ignored === true,
+          assignedAt: at(row.assignedAt),
         });
       }
       return { kind: "ok", senders };

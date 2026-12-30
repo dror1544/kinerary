@@ -7,7 +7,7 @@
 //
 // Shaped like the Telegram identity routes and the participants read: the caller proves itself with RUNTIME_EXCHANGE_KEY, the trip is
 // reached with the key its route says it holds, a redirect is never followed, the request is rebuilt from a closed set of validated fields
-// and the ANSWER is the gateway's own. The list has a CLOSED row of eight fields: a phone number cannot ride along (AC-5).
+// and the ANSWER is the gateway's own. The list has a CLOSED row of nine fields (the ninth, `assignedAt`, is an ISO instant or null): a phone number cannot ride along (AC-5).
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -72,9 +72,9 @@ const list = (tripId = TRIP, key = EXCHANGE) => send("GET", `/internal/t/${tripI
 const assign = (ref = REF, body = { username: "dana" }, tripId = TRIP, key = EXCHANGE) => send("PUT", `/internal/t/${tripId}/whatsapp-senders/${ref}`, body, key);
 const clear = (ref = REF, body = { username: "dana" }, tripId = TRIP, key = EXCHANGE) => send("DELETE", `/internal/t/${tripId}/whatsapp-senders/${ref}`, body, key);
 
-const row = (over = {}) => ({ ref: REF, name: "Dana", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-05T10:00:00.000Z", lastPhotoAt: null, photoCount: 2, username: null, ignored: false, ...over });
+const row = (over = {}) => ({ ref: REF, name: "Dana", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-05T10:00:00.000Z", lastPhotoAt: null, photoCount: 2, username: null, ignored: false, assignedAt: null, ...over });
 
-test("GET reaches THAT trip's site with the trip's own key and the trip id header; the answer is the closed eight-field row, and a phone number cannot ride along", async () => {
+test("GET reaches THAT trip's site with the trip's own key and the trip id header; the answer is the closed nine-field row, and a phone number cannot ride along", async () => {
   trip({ senders: [{ ...row(), phone: PHONE, secret: "internal-detail" }] }, 200, { "content-type": "application/json", "set-cookie": "a=b", "x-secret": "internal-detail" });
   const response = await list();
   const text = await response.text();
@@ -91,8 +91,22 @@ test("GET reaches THAT trip's site with the trip's own key and the trip id heade
   assert.notEqual(seen[0].key, EXCHANGE, "the control-plane key is never sent to a trip");
 });
 
+test("GET: `assignedAt` is carried when the site sends it (R2-1), and is null from a site that does not send it", async () => {
+  const withoutField = row();
+  delete withoutField.assignedAt;
+  trip({ senders: [row({ assignedAt: "2026-12-06T08:00:00.000Z" }), { ...withoutField, ref: "wa_" + "b".repeat(32) }] });
+  const response = await list();
+  const text = await response.text();
+  console.log(`EVIDENCE gateway GET whatsapp-senders, assignedAt carried / absent: HTTP ${response.status} body=${text}`);
+  assert.equal(response.status, 200);
+  const { senders } = JSON.parse(text);
+  assert.equal(senders[0].assignedAt, "2026-12-06T08:00:00.000Z");
+  assert.equal(senders[1].assignedAt, null, "a site from before the field: null, not a refusal");
+  assert.deepEqual(Object.keys(senders[0]).sort(), ["assignedAt", "firstSeen", "ignored", "lastPhotoAt", "lastSeen", "name", "photoCount", "ref", "username"]);
+});
+
 test("GET: a row that is not the closed shape makes the whole answer a 502; the switch being off is the gateway's own fixed 409; a missing route is a 404", async () => {
-  for (const bad of [row({ ref: "wa_short" }), row({ photoCount: -1 }), row({ photoCount: 1.5 }), row({ lastSeen: "yesterday" }), row({ username: "Dana K" }), row({ ignored: "yes" }), row({ name: "" }), row({ name: "x".repeat(81) }), row({ name: "bad\u0001name" }), null, "x"]) {
+  for (const bad of [row({ ref: "wa_short" }), row({ photoCount: -1 }), row({ photoCount: 1.5 }), row({ lastSeen: "yesterday" }), row({ username: "Dana K" }), row({ ignored: "yes" }), row({ assignedAt: "yesterday" }), row({ assignedAt: 5 }), row({ name: "" }), row({ name: "x".repeat(81) }), row({ name: "bad\u0001name" }), null, "x"]) {
     trip({ senders: [bad] });
     assert.equal((await list()).status, 502, JSON.stringify(bad));
   }

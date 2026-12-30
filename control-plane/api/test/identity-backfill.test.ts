@@ -375,13 +375,16 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       const k = wa();
       await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] }) });
       assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "switched on afterwards: still not re-created");
-      // Added back: a credential names the username again, so the record no longer makes it a removed person.
+      // Added back by SOMEBODY ELSE: a credential names the username again. The site's old number-to-name mapping (no time, or older than the removal)
+      // is still not theirs (R2-2: it was a test of the opposite before PR 6a); a decision the site made AFTER the removal is.
       const again = await mkUser(pool, "Pass Again"); await mkMember(pool, tripId, again, "member");
       await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [again, tripId, "h".repeat(40)]);
       await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] }) });
-      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd");
+      assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "the old mapping, with no time, is not the new holder's number");
+      await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd", assignedAt: new Date(Date.now() + 3600e3).toISOString() })] }) });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd", "an assignment made after the removal stands");
     });
-    test("F3: an UNUSED invite for a removed username is an offer, not a person: it does not bring the removed person's sender back; only a REDEEMED invite does", async () => {
+    test("F3: an UNUSED invite for a removed username is an offer, not a person: it does not bring the removed person's sender back; a REDEEMED invite alone does not either (R2-2), only a later site decision does", async () => {
       const { tripId, ownerId } = await world();
       const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
       await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
@@ -401,7 +404,9 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       const taker = await mkUser(pool, "Taker"); await mkMember(pool, tripId, taker, "member");
       await pool.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $2, redeemed_at = now() WHERE id = $1", [inviteId, taker]);
       await run(tripId, { siteReader: read });
-      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd", "a redeemed invite clears it");
+      assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "a redeemed invite alone does not give the old number to the new holder (R2-2)");
+      await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd", assignedAt: new Date(Date.now() + 3600e3).toISOString() })] }) });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd", "an assignment the site made after the removal stands");
     });
     test("NIT: the record of the removed names is its own savepoint: when it fails, the clearing of the member's identity rows still stands, the removal still succeeds, and one fixed line says the record is missing", async () => {
       const { tripId, ownerId } = await world();
@@ -422,7 +427,8 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
         (process.stderr as any).write = realWrite;
         await pool.query("DROP TRIGGER IF EXISTS idn_test_refuse ON control_plane.trip_removed_usernames");
       }
-      assert.equal(await row(tripId, "whatsapp", k), undefined, "the member's identity row is gone");
+      const left = (await row(tripId, "whatsapp", k))!;
+      assert.deepEqual([left.participant_username, left.decided_by, left.state], [null, "organizer", "ignored"], "the member's identity row is now the removal's nameless row (R2-2)");
       assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_removed_usernames WHERE trip_id = $1", [tripId])).rowCount, 0);
       assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 AND status = 'revoked'", [tripId, user])).rowCount, 1, "access ended");
       const text = written.join("");

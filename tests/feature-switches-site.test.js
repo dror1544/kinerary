@@ -204,8 +204,8 @@ describe('the features node (shared/config-visibility.js)', () => {
 
   // single-message-identity PR 1 (owner decisions 2026-12-16): the name is registered, nothing reads it yet. Off unless the literal true;
   // withheld from members; the Telegram-last-seen half has its own switch.
-  test('single_identity and single_identity_telegram_seen are registered, NOT member-visible, off by default, and never served in /api/config', () => {
-    for (const [name, surfaces] of [['single_identity', ['control_plane', 'relay', 'site']], ['single_identity_telegram_seen', ['control_plane', 'relay']]]) {
+  test('single_identity, single_identity_telegram_seen and single_identity_read are registered, NOT member-visible, off by default, and never served in /api/config', () => {
+    for (const [name, surfaces] of [['single_identity', ['control_plane', 'relay', 'site']], ['single_identity_telegram_seen', ['control_plane', 'relay']], ['single_identity_read', ['control_plane', 'relay', 'site']]]) {
       const entry = FEATURE_SWITCHES.find((s) => s.name === name);
       assert.ok(entry, `${name} must be in shared/feature-switches.js`);
       assert.equal(entry.memberVisible, false);

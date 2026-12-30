@@ -990,9 +990,10 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
 // A WhatsApp group member is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md, Contracts "Runtime gateway"). Three
 // server-to-server routes on the exchange key, shaped like the Telegram ones above and the participants read: the trip is reached with the
 // key the ROUTE says it holds, a redirect is never followed, the request is rebuilt HERE from the path's trip id and a closed set of
-// validated fields, and the ANSWER is built here from a closed set too. Never a phone number: the list's row is eight fields, `phone` is not
-// one of them, and a row that carries any other shape makes the whole answer a 502.
-//   GET    /internal/t/<trip>/whatsapp-senders        200 { senders: [ { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } ] } | 404 | 409
+// validated fields, and the ANSWER is built here from a closed set too. Never a phone number: the list's row is nine fields (the previous
+// release's eight and `assignedAt`, an ISO instant or null: when the sender's record on the site was last decided, by an organizer there or by the control plane's own PUT), `phone` is not one of them, and a row
+// that carries any other shape makes the whole answer a 502. A site from before `assignedAt` sends eight: the ninth is then null.
+//   GET    /internal/t/<trip>/whatsapp-senders        200 { senders: [ { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored, assignedAt } ] } | 404 | 409
 //   PUT    /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, unchanged?, recredited } | 404 | 409 { error }
 //   DELETE /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, cleared, returned } | 404
 // The sender's `ref` is the relay's keyed id (`wa_` + 32 hex). It rides a PATH segment here (never a query) and is in no log line.
@@ -1003,15 +1004,17 @@ const WHATSAPP_SENDER_CONFLICTS = new Set(["feature_off", "already_linked", "sen
 function cleanWhatsappSender(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return null;
   const { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } = row;
+  // Absent (a site from before the field) is null; present, it is an ISO instant or null, like the other times.
+  const assignedAt = row.assignedAt === undefined ? null : row.assignedAt;
   if (typeof ref !== "string" || !WHATSAPP_SENDER_REF.test(ref)) return null;
   if (name !== null && (typeof name !== "string" || name.length === 0 || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name))) return null;
-  for (const at of [firstSeen, lastSeen, lastPhotoAt]) {
+  for (const at of [firstSeen, lastSeen, lastPhotoAt, assignedAt]) {
     if (at !== null && (typeof at !== "string" || !ISO_INSTANT.test(at) || Number.isNaN(Date.parse(at)))) return null;
   }
   if (!Number.isInteger(photoCount) || photoCount < 0 || photoCount > 1_000_000) return null;
   if (username !== null && (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username))) return null;
   if (typeof ignored !== "boolean") return null;
-  return { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored };
+  return { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored, assignedAt };
 }
 async function tripWhatsappSendersRoute(req, res, tripId, kind, ref) {
   if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });

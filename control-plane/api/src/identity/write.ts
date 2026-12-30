@@ -288,7 +288,13 @@ export async function setIdentity(
     const held = row.decided_by === null ? null : { decidedBy: row.decided_by, decidedAt: row.decided_at };
     if (row.state === "ignored") {
       // Lifting: only an organizer or the site lifts one of theirs, and the lift must itself outrank or follow the ignore.
-      if (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held)) return { kind: "superseded", reason: "ignored" };
+      // ONE EXCEPTION, the removal's own row (PR 6a, R2-2: no name, no provenance, an organizer's decision, the REMOVED ACCOUNT kept): the very same
+      // account coming back and claiming the sender (a dashboard code redeemed from the old number, which names the account) is the person returning,
+      // not somebody else's guess, so a claim of a person's own rank (self or above) that names that account and is LATER than the removal lifts it.
+      // A claim that names no account (a Telegram group claim) or another account does not, and neither does any earlier or lower-ranked decision.
+      const returning = row.participant_username === null && row.verified_via === null && row.decided_by === "organizer" && row.account_user_id !== null
+        && account === row.account_user_id && decisionRank(input.decidedBy) >= 2 && row.decided_at !== null && input.at.getTime() > row.decided_at.getTime();
+      if (!returning && (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held))) return { kind: "superseded", reason: "ignored" };
     } else if (row.participant_username === username) {
       // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person, and an EXPLICIT
       // account that differs from the row's (an old link made without the account that a stale row still holds: the role is derived from it, so a
@@ -319,12 +325,14 @@ export async function setIdentity(
 }
 
 /**
- * "Not a member": the sender becomes `ignored`, keeps no name and no traveller, and records who decided it (so only an organizer or the site lifts
+ * "Not a member": the sender becomes `ignored`, keeps no name, no traveller and no account (the account an ignored row keeps is a REMOVAL's: `clearForRemoval`), and records who decided it (so only an organizer or the site lifts
  * it, `setIdentity` with no username). A sender with no row gets an `ignored` row with no name. An ignore already in
  * place is kept, except that an ORGANIZER's takes over the origin of a site's (the old path's `ignored_by`).
  */
 export async function ignoreSender(
-  db: Pool, tripId: string, channel: string, senderKey: string, input: { decidedBy: DecidedBy; at: Date }, options: WriteOptions = {},
+  db: Pool, tripId: string, channel: string, senderKey: string,
+  /** `removedAccount`: ONLY for the removal's own row made after the fact (`backfill.ts`: a number the site alone knew): the removed account, kept so the same person coming back lifts it. */
+  input: { decidedBy: DecidedBy; at: Date; removedAccount?: string | null }, options: WriteOptions = {},
 ): Promise<WriteOutcome> {
   const bad = shapeError(tripId, channel, senderKey);
   if (bad) return { kind: "rejected", reason: bad };
@@ -335,20 +343,29 @@ export async function ignoreSender(
     if (!row) {
       // A sender nobody has seen yet, hidden first: the hide is a decision and is kept; a later sighting finds it and stores no name.
       await client.query(
-        `INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, decided_by, decided_at, first_seen_at, last_seen_at)
-         VALUES ($1, $2, $3, $4, 'ignored', $5, $6, $6, $6)`,
-        [identityRowId(), tripId, channel, senderKey, input.decidedBy, input.at],
+        `INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, decided_by, decided_at, first_seen_at, last_seen_at, account_user_id)
+         VALUES ($1, $2, $3, $4, 'ignored', $5, $6, $6, $6, $7)`,
+        [identityRowId(), tripId, channel, senderKey, input.decidedBy, input.at, typeof input.removedAccount === "string" && input.removedAccount.length > 0 ? input.removedAccount : null],
       );
       return { kind: "written", created: true };
     }
-    if (row.state === "ignored" && !(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "unchanged" };
+    if (row.state === "ignored") {
+      // THE REMOVAL'S ROW IS THE ONLY IGNORED ROW THAT KEEPS AN ACCOUNT (`clearForRemoval`; this function drops it, below), and that account is what lets the
+      // same person coming back lift it (`setIdentity`). An organizer's (or the site's) explicit "Not a member" over it is a different decision, and
+      // an ignore is lifted only by an organizer: it takes the account off, so the row is a plain ignore from now on.
+      if (row.account_user_id !== null) {
+        await client.query("UPDATE control_plane.trip_identities SET account_user_id = NULL WHERE id = $1", [row.id]);
+        if (!(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "written", created: false };
+      } else if (!(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "unchanged" };
+    }
     if (row.state !== "ignored" && row.decided_by !== null && !decisionSupersedes({ decidedBy: input.decidedBy, decidedAt: input.at }, { decidedBy: row.decided_by, decidedAt: row.decided_at })) {
       return { kind: "superseded", reason: "rank" };
     }
+    // The account goes with the ignore (see above): an ignored row that names an account is, by construction, a removal's.
     await client.query(
       `UPDATE control_plane.trip_identities SET state = 'ignored', participant_username = NULL, verified_via = NULL, display_name = NULL,
-              decided_by = $2, decided_at = $3 WHERE id = $1`,
-      [row.id, input.decidedBy, input.at],
+              decided_by = $2, decided_at = $3, account_user_id = $4 WHERE id = $1`,
+      [row.id, input.decidedBy, input.at, typeof input.removedAccount === "string" && input.removedAccount.length > 0 ? input.removedAccount : null],
     );
     return { kind: "written", created: false };
   });
@@ -565,10 +582,21 @@ export async function mergePresence(
 // ── Removal and the roster ───────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * A removed member's rows, on EVERY channel, deleted: the rows that name one of their traveller usernames and the rows that name their account.
- * DELETED, not marked: the resolver answers `none` for a deleted row (and the old `trip_person_links` are deleted too). NOT gated on the switch, on
- * purpose: a row that outlived an off/on cycle of the switch is the #908 bug again (a removed member's number still resolving to their name), and
- * a DELETE of rows nobody reads costs nothing when there are none. Runs on any client, including `removeMember`'s own transaction.
+ * A removed member's rows, on EVERY channel, ended. NOT gated on the switch, on purpose: a row that outlived an off/on cycle of the switch is the #908
+ * bug again (a removed member's number still resolving to their name), and the writes below cost nothing when there are no rows. Runs on any client,
+ * including `removeMember`'s own transaction. The rows ended are the ones that name one of the person's traveller usernames and the ones that name
+ * their account.
+ *
+ * TELEGRAM and WHATSAPP rows are NOT deleted any more (single-message-identity PR 6a, "R2-2"): each becomes an organizer-decided NAMELESS row (no
+ * username, no name, no provenance, `decided_by = organizer`, `decided_at` now, `state = ignored`, the removed account kept so a later return of the
+ * same person can be told from somebody else). The sender still resolves to nobody, and the decision outranks any later self-claim, bot guess or older
+ * site mapping: the trip site still maps a removed member's number to their username (their photos stay credited; it is not told to forget it), and
+ * once the username is handed to a DIFFERENT person by a new invite, a deleted row would let the five-minute site follow attach the old number to them.
+ * Only a LATER organizer decision, or the same account coming back (`removal.ts`), puts a name on the sender again. The unique-traveller index does not
+ * see these rows (no username), and an ignored row keeps no name (the table's CHECK). The prompt counters and times stay (nothing new is sent).
+ * WEB rows are deleted: their key is derived from the USERNAME, so a new holder of the name is the same sender by construction and no number outlives
+ * the person there.
+ * Returns the number of rows ended (both kinds).
  */
 export async function clearForRemoval(
   db: Queryable, tripId: string, who: { usernames?: readonly string[]; accountUserId?: string | null },
@@ -577,12 +605,20 @@ export async function clearForRemoval(
   const usernames = (who.usernames ?? []).filter((u): u is string => typeof u === "string" && u.length > 0);
   const account = typeof who.accountUserId === "string" && who.accountUserId.length > 0 ? who.accountUserId : null;
   if (usernames.length === 0 && account === null) return 0;
-  const result = await db.query(
-    `DELETE FROM control_plane.trip_identities
-      WHERE trip_id = $1 AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
+  const tombstoned = await db.query(
+    `UPDATE control_plane.trip_identities
+        SET participant_username = NULL, display_name = NULL, verified_via = NULL,
+            decided_by = 'organizer', decided_at = now(), state = 'ignored', account_user_id = $3
+      WHERE trip_id = $1 AND channel IN ('telegram', 'whatsapp')
+        AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
     [tripId, usernames, account],
   );
-  return result.rowCount ?? 0;
+  const deleted = await db.query(
+    `DELETE FROM control_plane.trip_identities
+      WHERE trip_id = $1 AND channel = 'web' AND (participant_username = ANY($2::text[]) OR ($3::text IS NOT NULL AND account_user_id = $3))`,
+    [tripId, usernames, account],
+  );
+  return (tombstoned.rowCount ?? 0) + (deleted.rowCount ?? 0);
 }
 
 /**
