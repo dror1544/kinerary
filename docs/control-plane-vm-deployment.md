@@ -1016,7 +1016,7 @@ keys): the worker refuses to start otherwise. Unset, a request stays `requested`
 states: `docs/specs/sprint-10/x-trip-delete.md`.
 
 A request in state `close_failed` was given up on (the operator notice names it, the step and the code). Its trip stays
-marked, so nothing builds it. Fix the cause, then send it round again; the steps already done are kept:
+marked, so nothing builds it and no new interview starts for it. Fix the cause, then send it round again; the steps already done are kept:
 
 ```sql
 UPDATE control_plane.trip_deletion_requests SET state = 'requested', attempts = 0, next_attempt_at = NULL
@@ -2232,7 +2232,10 @@ and left the family's site down:
 | trip containers | 1 | `order=3` | set at creation by `provisioning/adapters.py` |
 
 `scripts/trip-autostart.py --trip <slug> [--on|--off]` shows or changes one trip
-(run with `sudo KINERARY_DEPLOY_ROOT=/opt/kinerary-deploy` here). Two things do
+(run with `sudo KINERARY_DEPLOY_ROOT=/opt/kinerary-deploy` here). `--on` first asks
+the control-plane database whether the trip is marked for deletion, and refuses a
+marked trip and an unanswered question; here it also needs
+`KINERARY_COMPOSE_PROJECT=kinerary-cp`, as `vm-teardown-trip.sh` sets it. Two things do
 NOT come back on their own after a VM reboot and still need a hand: each trip's
 trip-mcp bridge (`setup-mcp.sh --restart-only --trip-dir <trip dir>` as `hermes`),
 and the companion gateway's parked trip-mcp connection (restart the gateway after

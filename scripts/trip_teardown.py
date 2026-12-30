@@ -44,8 +44,9 @@ found a step that quietly undoes itself. This is that run's order, as a command:
                 already gone is a success: a teardown is run again after a partial failure.
                 --keep-container has nothing to keep there and is refused.
   6. database   revoke any still-live group-binding token FIRST (issue #175)
-                and any unused site invite (the rows stay),
-                then close chat bindings (closed_reason 'trip_destroyed'),
+                any unused site invite and any unused interview link (the rows
+                stay), then close the open interview and the chat bindings
+                (closed_reason 'trip_destroyed'),
                 clear the gateway route (runtime_routes: no public_host, no
                 upstream_url, state 'suspended' — the gateway then answers the
                 name with the 404 of a name that never existed),
@@ -405,6 +406,8 @@ def resolve(target: str, *, lift_refused_states: bool = False, request_driven: b
         f"WHERE trip_id = '{trip['id']}' AND expires_at > now()") or 0)
     trip["live_site_invites"] = int(psql(
         f"SELECT count(*) FROM control_plane.site_invites WHERE trip_id = '{trip['id']}' AND state = 'unused'") or 0)
+    trip["live_interview_links"] = int(psql(
+        f"SELECT count(*) FROM control_plane.interview_enrollments WHERE trip_id = '{trip['id']}' AND state = 'issued'") or 0)
     trip["live_whatsapp_codes"] = int(psql(
         f"SELECT count(*) FROM control_plane.chat_binding_codes "
         f"WHERE trip_id = '{trip['id']}' AND state = 'issued' AND expires_at > now()")
@@ -932,6 +935,14 @@ REVOKE_GROUP_TOKENS = ("UPDATE control_plane.telegram_group_binding_tokens SET e
 REVOKE_SITE_INVITES = ("UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now() "
                        "WHERE trip_id = '{id}' AND state = 'unused'")
 
+# An interview link nobody has used is a way onto the trip too (it starts an interview): revoked, the row kept. Only
+# `issued`: a consumed or expired link opens nothing. Its place is the lock order `executeClear` and the link's redemption
+# take: after the tokens, BEFORE the sessions and `trips` (redemption locks the link's row first, then the trip, then writes
+# the session). Under READ COMMITTED a redemption that won the row leaves it `consumed` for this statement to skip, and the
+# session it committed is closed by the next statement.
+REVOKE_ENROLLMENTS = ("UPDATE control_plane.interview_enrollments SET state = 'revoked' "
+                      "WHERE trip_id = '{id}' AND state = 'issued'")
+
 # WhatsApp (spec 625, S2). A one-time code (chat_binding_codes) is a way to bind a chat to this trip, so it is expired in
 # the same transaction as everything else - and FIRST, before REVOKE_GROUP_TOKENS and every other statement: the code row
 # is the first lock redemption takes (code row, then the binding, then `trips` through the foreign key), so teardown must
@@ -1081,14 +1092,14 @@ RENAME_SLUG = """UPDATE control_plane.trips SET slug = '{new}', updated_at = now
 
 #: The database step's statements, IN THE ORDER THEY RUN, by name. The transaction is built from this list and nothing
 #: else, so a test that reads it (AC-16) is reading what runs. Why each position is where it is is on the statement's own
-#: comment above: the code expiry, the token revoke and the invite revoke come FIRST (the lock order redemption takes,
-#: issue #175, #387, #661), the closes after those, `trips` after all of them, the pin clear LAST (#349/#461). The owner's request's Telegram
+#: comment above: the code expiry, the token revoke, the invite revoke and the interview-link revoke come FIRST (the lock
+#: order redemption takes, issue #175, #387, #661), the closes after those, `trips` after all of them, the pin clear LAST (#349/#461). The owner's request's Telegram
 #: link revoke is NOT in this list: it is the step after "database", in a transaction of its own (see REVOKE_TELEGRAM_LINKS).
-DB_ORDER = ("expire_codes", "revoke_group_tokens", "revoke_site_invites", "close_sessions", "close_whatsapp",
-            "close_all_bindings", "clear_runtime_route", "rename_slug", "clear_pin")
+DB_ORDER = ("expire_codes", "revoke_group_tokens", "revoke_site_invites", "revoke_enrollments", "close_sessions",
+            "close_whatsapp", "close_all_bindings", "clear_runtime_route", "rename_slug", "clear_pin")
 DB_SQL = {
     "expire_codes": EXPIRE_CHAT_BINDING_CODES, "revoke_group_tokens": REVOKE_GROUP_TOKENS,
-    "revoke_site_invites": REVOKE_SITE_INVITES, "close_sessions": CLOSE_SESSIONS,
+    "revoke_site_invites": REVOKE_SITE_INVITES, "revoke_enrollments": REVOKE_ENROLLMENTS, "close_sessions": CLOSE_SESSIONS,
     "close_whatsapp": CLOSE_WHATSAPP_BINDINGS, "close_all_bindings": CLOSE_ALL_BINDINGS,
     "clear_runtime_route": CLEAR_RUNTIME_ROUTE, "rename_slug": RENAME_SLUG, "clear_pin": CLEAR_TEARDOWN_PIN,
 }
@@ -1114,7 +1125,8 @@ def revoke_telegram_links(trip_id: str) -> dict:
 
 def retire_in_db(trip: dict) -> str:
     # LOCK ORDER (issue #387), both branches: group-binding tokens, site invites,
-    # intake sessions, chat bindings, the gateway route (CLEAR_RUNTIME_ROUTE),
+    # interview links (enrollments), intake sessions, chat bindings, the gateway
+    # route (CLEAR_RUNTIME_ROUTE),
     # `trips` (rename branch), then the teardown-pin
     # clear LAST. It must agree with `executeClear` (control-plane/api/src/
     # trip-clear.ts: tokens, enrollments, sessions, bindings, `trips` LAST) and
@@ -1919,13 +1931,15 @@ def step_group_notice(run: Run) -> Outcome:
 def step_database(run: Run) -> Outcome:
     trip = run.trip
     needed = (trip["open_bindings"] > 0 or trip["live_group_tokens"] > 0 or trip.get("live_whatsapp_codes", 0) > 0
-              or trip.get("live_site_invites", 0) > 0 or not trip["slug"].startswith("retired-"))
+              or trip.get("live_site_invites", 0) > 0 or trip.get("live_interview_links", 0) > 0
+              or not trip["slug"].startswith("retired-"))
     new_slug = retire_in_db(trip)
     run.say(OK, f"database   bindings closed, slug -> {new_slug}")
     return Outcome(DONE if needed else NOTHING,
                    {"bindings": trip["open_bindings"], "group_tokens": trip["live_group_tokens"],
                     "whatsapp_codes": trip.get("live_whatsapp_codes", 0),
-                    "site_invites": trip.get("live_site_invites", 0)})
+                    "site_invites": trip.get("live_site_invites", 0),
+                    "interview_links": trip.get("live_interview_links", 0)})
 
 
 def step_telegram_links(run: Run) -> Outcome:
@@ -2080,7 +2094,7 @@ CLI, REQUEST = "cli", "request"
 #:   - "allowlist" before "profile": the interviewer's cron ticker recreates a profile it still has an allowlist entry for.
 #:   - "pin" before everything that stops something: the reconciler would otherwise start the gateway again (#349).
 #:   - "group notice" before "database": the line goes to a group while the group is still bound; the database step closes it.
-#:   - "database" revokes group-binding tokens, site invites and WhatsApp codes BEFORE it closes bindings and renames the slug: that is
+#:   - "database" revokes group-binding tokens, site invites, interview links and WhatsApp codes BEFORE it closes bindings and renames the slug: that is
 #:     DB_ORDER, which the one transaction is built from (#175, #387, #661).
 #:   - "telegram links" after "database", in a transaction of its own: inside the database transaction it deadlocked with a
 #:     member's removal and an invite redemption (H3). The links, and the sessions they minted, stay valid a moment longer
@@ -2321,11 +2335,13 @@ def _operate(args: argparse.Namespace, trip: dict) -> int:
           else f"{public_steps(topo)} + LXC for {orig}") if topo else "never provisioned"),
         ("database", trip["open_bindings"] > 0 or trip["live_group_tokens"] > 0
          or trip.get("live_whatsapp_codes", 0) > 0 or trip.get("live_site_invites", 0) > 0
+         or trip.get("live_interview_links", 0) > 0
          or not trip["slug"].startswith("retired-"),
          f"close {trip['open_bindings']} binding(s), revoke {trip['live_group_tokens']} live "
          f"group-binding token(s)"
          + (f" and expire {trip['live_whatsapp_codes']} live WhatsApp code(s)" if trip.get("live_whatsapp_codes") else "")
          + (f" and revoke {trip['live_site_invites']} unused site invite(s)" if trip.get("live_site_invites") else "")
+         + (f" and revoke {trip['live_interview_links']} unused interview link(s)" if trip.get("live_interview_links") else "")
          + f", retire slug {trip['slug']}"),
         ("documents", originals > 0,
          f"archive and remove {originals} kept original(s); registry rows stay, marked unstored"),

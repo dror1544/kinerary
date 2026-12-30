@@ -160,13 +160,17 @@ def ssh_teardown_transport(host: str, user: str, key_path: str, known_hosts: str
 
 def transport_from_settings(settings: Mapping[str, str]) -> "Transport | None":
     """None when not one of SETTINGS is set. Raises ValueError, naming variables and never a value, when only some are,
-    when the key or the pin is not a file, or when group or others can open the key."""
+    when the host or the user begins with `-`, when the key or the pin is not a file, or when group or others can open
+    the key."""
     values = {name: (settings.get(name) or "").strip() for name in SETTINGS}
     if not any(values.values()):
         return None
     missing = [name for name, value in values.items() if not value]
     if missing:
         raise ValueError("TRIP_TEARDOWN_SSH_* is set but incomplete; it needs " + ", ".join(missing))
+    for name in ("TRIP_TEARDOWN_SSH_HOST", "TRIP_TEARDOWN_SSH_USER"):
+        if values[name].startswith("-"):
+            raise ValueError(f"{name} begins with '-', which ssh would read as an option")
     for name in ("TRIP_TEARDOWN_SSH_KEY", "TRIP_TEARDOWN_SSH_KNOWN_HOSTS"):
         values[name] = os.path.expanduser(values[name])
         if not os.path.isfile(values[name]):
@@ -490,7 +494,8 @@ class TripDeleteSweep:
 
     def _tell(self, conn: psycopg.Connection, claimed: dict, answer: Answer) -> None:
         """One notice to the operator and one to the owner, queued in the transaction that gives up, so there is exactly
-        one of each. Telegram only: a recipient that is not a numeric Telegram user id is not written."""
+        one of each. Telegram only: a recipient that is not a numeric Telegram user id is not written. A `not_owner`
+        answer says the requester does not own the trip, so nothing about it goes to them: the operator alone is told."""
         trip_id, request_id = claimed["trip_id"], claimed["id"]
 
         def queue(kind: str, recipient: str, payload: dict) -> None:
@@ -507,6 +512,11 @@ class TripDeleteSweep:
                    "safe_error_code": answer.code or "failed"})
         else:
             logger.error(f"trip_delete.operator_not_told request={request_id} reason=no CONTROL_PLANE_OPERATOR_CHAT_ID")
+
+        if answer.code == "not_owner":
+            logger.warning(f"trip_delete.owner_not_told request={request_id} "
+                           "reason=the host says the requester does not own the trip")
+            return
 
         whose = {"user": claimed["requested_by"], "trip": trip_id}
         owner = conn.execute(

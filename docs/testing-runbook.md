@@ -59,20 +59,24 @@ scripts/teardown-trip.py --trip <slug|trip_id> --execute  # do it
 The inverse of provisioning: backs everything up first, then the interviewer's
 allowlist entry, the companion's gateway and trip-mcp bridge, the Cloudflare
 record and ingress rule, the NPM host and the LXC (through the worker's own
-provisioner), the chat bindings, any still-live group-binding tokens (issue
-#175), and slug (`retired-<slug>-<yyyymmdd>`, which frees the name), the
+provisioner), then one database step (it expires unused WhatsApp codes and
+group-binding tokens (issue #175), revokes unused site invites and interview
+links, closes the open interview and the chat bindings, suspends the site's
+route, and retires the slug as
+`retired-<slug>-<yyyymmdd>`, which frees the name; rows are kept), the
 deploy directory, and the profile. **Order matters in one
 place**: the allowlist entry goes, and the interviewer restarts, *before* the
 profile is deleted — the interviewer runs a cron ticker per allowlisted profile,
 and on 2026-09-11 that ticker recreated a deleted profile's directory, which is
 enough to make the next trip of that name install without a companion.
 
-**Order matters a second time, inside `retire_in_db`'s own transaction**:
-revoking any still-live group-binding token runs *before* closing chat
-bindings and renaming the slug, not after — reversed, it deadlocks against a
-concurrent `redeemGroupBindingToken` call (a real `40P01`, reproduced against
-Postgres, issue #175). See `REVOKE_GROUP_TOKENS`'s comment in
-`scripts/teardown-trip.py` for the lock order.
+**Order matters a second time, inside `retire_in_db`'s own transaction**
+(`DB_ORDER` in `scripts/trip_teardown.py`): codes and tokens first, then
+interview links, then the interview, then the bindings, and `trips` after all
+of them (only the teardown pin is cleared later). That is the order redemption
+and `executeClear` take. Reversed, the group-token revoke
+deadlocks against a concurrent `redeemGroupBindingToken` call (a real `40P01`,
+reproduced against Postgres, issue #175). See the statements' own comments.
 
 It refuses a trip past `ready_private` (real people have used it) and a profile
 another trip's open binding still names. There is no `--force`.
@@ -88,7 +92,8 @@ container by name, wipe its data on first provision, and reuse its IP.
 Every trip container is created with `--onboot 1 --startup order=3`, after TrueNAS
 (order 1, which serves their NFS mount) and the control-plane VM (order 2). Turn it
 off for one trip with `scripts/trip-autostart.py --trip <slug> --off`
-(`--on` restores it; no flag shows it).
+(`--on` restores it; no flag shows it). `--on` is refused for a trip marked for
+deletion, and when the control-plane database cannot be asked.
 
 ## The control-plane DB suites destroy the database they are given
 

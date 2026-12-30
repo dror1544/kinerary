@@ -285,6 +285,13 @@ class TheSshTransport(unittest.TestCase):
                 td.transport_from_settings({**self.settings, name: str(self.tmp / "absent")})
             self.assertIn(name, str(ctx.exception))
 
+    def test_a_host_or_user_that_ssh_would_read_as_an_option_refuses_at_start(self):
+        for name in ("TRIP_TEARDOWN_SSH_HOST", "TRIP_TEARDOWN_SSH_USER"):
+            with self.subTest(name), self.assertRaises(ValueError) as ctx:
+                td.transport_from_settings({**self.settings, name: "-xsentinel"})
+            self.assertIn(name, str(ctx.exception))
+            self.assertNotIn("xsentinel", str(ctx.exception))
+
     def test_it_is_the_forced_command_argv_with_a_pinned_host_and_the_request_on_stdin(self):
         send = td.transport_from_settings(self.settings)
         calls = []
@@ -715,6 +722,16 @@ class RetriesAndGivingUp(DbCase):
                 row = self.row(trip)
                 self.assertEqual((row["state"], row["attempts"], row["next_attempt_at"], len(transport.sent)),
                                  ("close_failed", 1, None, 1))
+
+    def test_a_requester_the_host_says_is_not_the_owner_is_sent_nothing_and_the_operator_is_told(self):
+        trip = self.make_trip(telegram="555000111")
+        with self.assertLogs("control_plane_worker", level="WARNING") as logs:
+            self.assertEqual(self.sweep(FakeTransport(refused_answer("not_owner"))).maybe_run()["outcome"], "gave_up")
+        (operator,) = self.notices(trip)
+        self.assertEqual((operator["notification_type"], operator["recipient"]), ("operator_trip_deletion_failed", self.OPERATOR))
+        self.assertEqual(operator["payload"]["safe_error_code"], "not_owner")
+        self.assertNotIn("Alsace Christmas", repr(self.notices(trip)))
+        self.assertTrue(any("owner_not_told" in line for line in logs.output), logs.output)
 
     def test_a_word_the_host_never_sends_reaches_neither_the_row_nor_the_notice(self):
         trip = self.make_trip(telegram="555000111")

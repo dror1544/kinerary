@@ -29,6 +29,7 @@ import { looksLikeDate, placeYearlessDay, readDayMonth, readFullDate } from "./d
 import { applyOps, draftDigest, warningLines, type Line, type Op } from "./typed-changes.js";
 import { listAnswerSources, type SourceDisposition } from "./answer-provenance.js";
 import { resolveTypedOption } from "./choice-aliases.js";
+import { tripNotRemovedSql } from "./trip-retirement.js";
 
 /**
  * Which documents support which confirmed answers, pinned to the version being
@@ -3507,13 +3508,18 @@ export async function startSessionInTx(
       end_date: string | null;
       trip_type: string | null;
       trip_type_other: string | null;
+      removal_asked: boolean;
     }>(
       `SELECT lifecycle_state, destination_label, start_date::text AS start_date, end_date::text AS end_date, trip_type,
-              draft_inputs->>'trip_type_other' AS trip_type_other
+              draft_inputs->>'trip_type_other' AS trip_type_other, deletion_requested_at IS NOT NULL AS removal_asked
          FROM control_plane.trips WHERE id = $1 FOR UPDATE`,
       [enrollment.tripId],
     );
     const [trip] = tripRow.rows;
+    // NO NEW INTERVIEW on a trip its owner asked to remove: not by web, deep link, the bot's bind route or an approval, which all
+    // start here. Read under the trip lock, so a request committing meanwhile is seen. FIRST, so a forwarded link on such a trip
+    // puts no question to anyone. An interview already running is not stopped here: the teardown's database step closes it.
+    if (trip?.removal_asked) return refuse({ ok: false, reason: "TRIP_NOT_DRAFT" });
     // ONE ORGANIZER, ONE TELEGRAM (#519). Asked FIRST, under the trip lock just taken, and before the lifecycle question
     // below: a link forwarded to a stranger on a trip whose interview is already running is a valid link that must say
     // "this belongs to another organizer", not the "bad link" a non-draft trip answers. The only input about the person
@@ -3807,7 +3813,7 @@ export async function getSession(
   }>(
     `SELECT id, trip_id, user_id, state, phase, awaiting, answers, ui_state, interpret_path, language
      FROM control_plane.intake_sessions
-     WHERE session_token_digest = $1`,
+     WHERE session_token_digest = $1 AND ${tripNotRemovedSql("intake_sessions.trip_id")}`,
     [digest],
   );
   const [session] = row.rows;
@@ -4383,7 +4389,8 @@ export async function getSessionForAgent(db: pg.Pool, chatId: string): Promise<G
      WHERE t.chat_id = $1
        AND t.closed_at IS NULL
        AND t.expires_at > now()
-       AND s.state <> 'confirmed'`,
+       AND s.state <> 'confirmed'
+       AND ${tripNotRemovedSql("s.trip_id")}`,
     [chatId],
   );
   const [session] = row.rows;
@@ -4618,6 +4625,20 @@ interface LockedSession {
  * one live session per chat, so the first sort key can never tie.
  */
 async function lockSession(
+  client: pg.PoolClient,
+  locator: SessionLocator,
+): Promise<LockedSession | null> {
+  const session = await lockSessionRow(client, locator);
+  if (!session) return null;
+  // A trip its owner removed has no session, whoever asks and however. A SEPARATE statement, after the row lock: a writer that waited
+  // for the lock while the removal committed must see the removal, and a condition inside the locking SELECT would read `trips` as
+  // it stood before the wait.
+  const stands = await client.query(
+    `SELECT 1 FROM control_plane.intake_sessions s WHERE s.id = $1 AND ${tripNotRemovedSql("s.trip_id")}`, [session.id]);
+  return stands.rowCount ? session : null;
+}
+
+async function lockSessionRow(
   client: pg.PoolClient,
   locator: SessionLocator,
 ): Promise<LockedSession | null> {
@@ -6234,7 +6255,7 @@ export async function saveSourceDocument(
   const res = await db.query(
     `UPDATE control_plane.intake_sessions
      SET source_document = $2::jsonb, updated_at = now()
-     WHERE session_token_digest = $1 AND state <> 'confirmed'`,
+     WHERE session_token_digest = $1 AND state <> 'confirmed' AND ${tripNotRemovedSql("intake_sessions.trip_id")}`,
     [sessionTokenDigest(rawSessionToken), JSON.stringify(doc)],
   );
   if (res.rowCount === 0) return { ok: false, reason: "NOT_FOUND" };
@@ -6268,7 +6289,7 @@ export async function saveSourceDocumentForChat(
   const res = await db.query(
     `UPDATE control_plane.intake_sessions
      SET source_document = $2::jsonb, updated_at = now()
-     WHERE telegram_chat_id = $1 AND state <> 'confirmed'`,
+     WHERE telegram_chat_id = $1 AND state <> 'confirmed' AND ${tripNotRemovedSql("intake_sessions.trip_id")}`,
     [chatId, JSON.stringify(doc)],
   );
   if (res.rowCount === 0) return { ok: false, reason: "NOT_FOUND" };
@@ -6304,7 +6325,8 @@ function cleanConsularContacts(raw: unknown): ConsularContact[] {
 
 export async function sessionActive(db: pg.Pool, rawSessionToken: string): Promise<boolean> {
   const row = await db.query(
-    "SELECT 1 FROM control_plane.intake_sessions WHERE session_token_digest = $1 AND state <> 'confirmed'",
+    `SELECT 1 FROM control_plane.intake_sessions
+      WHERE session_token_digest = $1 AND state <> 'confirmed' AND ${tripNotRemovedSql("intake_sessions.trip_id")}`,
     [sessionTokenDigest(rawSessionToken)],
   );
   return row.rows.length > 0;

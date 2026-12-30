@@ -200,6 +200,24 @@ describe("a removed trip's site invites", { skip: SKIP }, () => {
     return { cast, unused, revoked, expired };
   }
 
+  test("redeeming a lapsed invite never writes 'expired' over one revoked in the meantime", async () => {
+    const cast = await mkCast(pool);
+    const lapsed = await invite(cast.tripId, cast.ownerId, "unused", "-1 minute");
+    // The revoke lands between the route's read and its write, as a removal's close or an organizer's Revoke can.
+    const racing = {
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes("SET state = 'expired'")) await pool.query("UPDATE control_plane.site_invites SET state = 'revoked' WHERE id = $1", [lapsed.id]);
+        return pool.query(sql, params);
+      },
+      connect: () => pool.connect(),
+    } as unknown as pg.Pool;
+    const other = makeApp(racing).app;
+    try {
+      await call(other, null, "POST", "/v1/site-invites/redeem", { token: lapsed.token, method: "password", password: "a-long-password" });
+    } finally { await other.close(); }
+    assert.equal((await pool.query("SELECT state FROM control_plane.site_invites WHERE id = $1", [lapsed.id])).rows[0].state, "revoked");
+  });
+
   for (const which of ["unused", "revoked", "expired"] as const) {
     test(`inspecting and redeeming a removed trip's ${which} invite answers as an unknown token does`, async () => {
       const made = await removed();

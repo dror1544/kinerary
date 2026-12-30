@@ -32,3 +32,10 @@ export const NOT_RETIRED_SQL = `t.slug NOT LIKE '${RETIRED_SLUG_PREFIX}%'`;
  * slug is not retired yet is still live. Assumes the alias `t`.
  */
 export const REMOVED_BY_OWNER_SQL = `(t.deletion_requested_at IS NOT NULL AND t.slug LIKE '${RETIRED_SLUG_PREFIX}%')`;
+
+/**
+ * The same fact for a row that only carries a trip id (an interview session, a chat's interview binding): true while that trip has NOT
+ * been removed by its owner. `tripIdColumn` is a column of the OUTER query, written out by the caller, never a value from a request.
+ */
+export const tripNotRemovedSql = (tripIdColumn: string): string =>
+  `NOT EXISTS (SELECT 1 FROM control_plane.trips t WHERE t.id = ${tripIdColumn} AND ${REMOVED_BY_OWNER_SQL})`;

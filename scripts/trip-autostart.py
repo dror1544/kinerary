@@ -11,9 +11,15 @@ the switch for the exception — a trip that should stay down after a reboot.
     scripts/trip-autostart.py --trip japan-2026 --off    # stays down after a host reboot
     scripts/trip-autostart.py --trip japan-2026 --on     # starts on boot again, order 3
 
-On the Proxmox VM the deploy root is root-only:
+On the Proxmox VM the deploy root is root-only, and `--on` needs the compose project too:
 
-    sudo KINERARY_DEPLOY_ROOT=/opt/kinerary-deploy python3 scripts/trip-autostart.py --trip <slug> --off
+    sudo KINERARY_DEPLOY_ROOT=/opt/kinerary-deploy KINERARY_COMPOSE_PROJECT=kinerary-cp \
+        python3 scripts/trip-autostart.py --trip <slug> --on
+
+`--on` is refused for a trip its owner asked to delete: the removal takes the site
+down and must not be undone from here. The mark is read from the control-plane
+database (the compose project's postgres, `KINERARY_COMPOSE_PROJECT`), and `--on` is
+refused too when it cannot be read. Showing and `--off` do not ask.
 
 The container is the vmid in the trip's topology.yaml, and it must still carry
 the hostname that topology gives it. Anything else is refused: a VMID Proxmox
@@ -75,6 +81,32 @@ def load_provisioning_env() -> None:
             m = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line.strip())
             if m:
                 os.environ.setdefault(m.group(1), m.group(2).strip().strip('"').strip("'"))
+
+
+#: Read through to_jsonb, so a database from before the column answers "not marked" instead of failing. The slug is checked
+#: against SLUG before it gets here.
+MARK_SQL = ("SELECT count(*) FROM control_plane.trips t WHERE t.slug = '{slug}' "
+            "AND (to_jsonb(t)->>'deletion_requested_at') IS NOT NULL")
+
+
+def marked_for_deletion(slug: str) -> bool:
+    """Whether the trip's owner asked for it to be deleted. Raises Refused when the database does not say."""
+    load_provisioning_env()
+    container = f"{os.environ.get('KINERARY_COMPOSE_PROJECT', 'kinerary-control-plane-local')}-postgres-1"
+    try:
+        out = subprocess.run(
+            ["docker", "exec", "-i", container, "psql", "-U", "kinerary_control_plane", "-d", "kinerary_control_plane",
+             "-v", "ON_ERROR_STOP=1", "-At"],
+            input=MARK_SQL.format(slug=slug), capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused(f"the control-plane database could not be asked whether {slug} is being deleted "
+                      f"({type(exc).__name__}, container {container}; KINERARY_COMPOSE_PROJECT names the project)") from None
+    answer = out.stdout.strip()
+    if out.returncode != 0 or not answer.isdigit():
+        raise Refused(f"the control-plane database did not say whether {slug} is being deleted "
+                      f"(container {container}; KINERARY_COMPOSE_PROJECT names the project): {out.stderr.strip()[:200]}")
+    return int(answer) > 0
 
 
 def parse_topology(text: str) -> tuple[str, str]:
@@ -181,6 +213,15 @@ def main(argv: list[str] | None = None) -> int:
     if not SLUG.match(args.trip):
         print(f"refused: {args.trip!r} is not a slug", file=sys.stderr)
         return 2
+    if args.on:
+        try:
+            marked = marked_for_deletion(args.trip)
+        except Refused as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
+        if marked:
+            print(f"refused: {args.trip} is marked for deletion; its site is not started again", file=sys.stderr)
+            return 2
     topology = DEPLOY_ROOT / "trips" / args.trip / "topology.yaml"
     if not topology.is_file():
         print(f"refused: no {topology}", file=sys.stderr)

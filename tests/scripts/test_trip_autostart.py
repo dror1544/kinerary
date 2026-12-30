@@ -9,6 +9,8 @@ now belongs to some other container.
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -75,7 +77,8 @@ class Main(unittest.TestCase):
         (root / "trips" / "japan-2026").mkdir(parents=True)
         (root / "trips" / "japan-2026" / "topology.yaml").write_text(TOPOLOGY)
         for patcher in (mock.patch.object(autostart, "DEPLOY_ROOT", root),
-                        mock.patch.object(autostart, "load_provisioning_env", lambda: None)):
+                        mock.patch.object(autostart, "load_provisioning_env", lambda: None),
+                        mock.patch.object(autostart, "marked_for_deletion", lambda slug: False)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -124,6 +127,7 @@ class VmContainer(unittest.TestCase):
         self.host, self.adapter = fx.host_with_trip(self.store, "japan-2026")
         for patcher in (mock.patch.object(autostart, "DEPLOY_ROOT", root),
                         mock.patch.object(autostart, "load_provisioning_env", lambda: None),
+                        mock.patch.object(autostart, "marked_for_deletion", lambda slug: False),
                         mock.patch.object(autostart, "container_adapter", lambda: self.adapter),
                         mock.patch.object(autostart, "proxmox", side_effect=AssertionError("a container trip never reaches Proxmox"))):
             patcher.start()
@@ -193,3 +197,61 @@ class VmContainer(unittest.TestCase):
             code, text = self.run_main("--off")
         self.assertEqual(2, code, text)
         self.assertIn("TRIP_CONTAINER_SSH_USER", text)
+
+    # a trip its owner asked to delete
+
+    def test_on_is_refused_for_a_trip_marked_for_deletion_and_nothing_is_asked_of_the_host(self):
+        self.host.containers["japan-2026"]["running"] = False
+        with mock.patch.object(autostart, "marked_for_deletion", lambda slug: slug == "japan-2026"):
+            code, text = self.run_main("--on")
+        self.assertEqual(2, code, text)
+        self.assertIn("marked for deletion", text)
+        self.assertEqual([], self.host.requests)
+        self.assertFalse(self.host.containers["japan-2026"]["running"])
+
+    def test_on_is_refused_when_the_mark_cannot_be_read(self):
+        def unreadable(slug):
+            raise autostart.Refused("the control-plane database could not be read")
+        with mock.patch.object(autostart, "marked_for_deletion", unreadable):
+            code, text = self.run_main("--on")
+        self.assertEqual(2, code, text)
+        self.assertEqual([], self.host.requests)
+
+    def test_off_and_show_do_not_ask_about_the_mark(self):
+        with mock.patch.object(autostart, "marked_for_deletion", side_effect=AssertionError("asked")):
+            self.assertEqual(0, self.run_main()[0])
+            self.assertEqual(0, self.run_main("--off")[0])
+
+
+class TheMark(unittest.TestCase):
+    """How the mark is read: the control-plane database, as the teardown reads it."""
+
+    def read(self, *, returncode=0, stdout="0\n", raises=None):
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            if raises:
+                raise raises
+            return subprocess.CompletedProcess(args, returncode, stdout, "boom")
+
+        with mock.patch.object(autostart, "load_provisioning_env", lambda: None), \
+                mock.patch.object(autostart.subprocess, "run", run), \
+                mock.patch.dict(os.environ, {"KINERARY_COMPOSE_PROJECT": "someproject"}):
+            return autostart.marked_for_deletion("japan-2026"), calls
+
+    def test_a_count_is_the_answer_and_the_slug_is_in_the_query_only(self):
+        marked, calls = self.read(stdout="1\n")
+        self.assertTrue(marked)
+        (args, kwargs), = calls
+        self.assertIn("someproject-postgres-1", args)
+        self.assertIn("'japan-2026'", kwargs["input"])
+        # a database from before the column reads as "not marked" instead of failing
+        self.assertIn("to_jsonb(t)->>'deletion_requested_at'", kwargs["input"])
+        self.assertFalse(self.read(stdout="0\n")[0])
+
+    def test_a_database_that_does_not_answer_is_a_refusal_and_never_not_marked(self):
+        for kwargs in ({"returncode": 1, "stdout": ""}, {"stdout": ""}, {"raises": FileNotFoundError("docker")},
+                       {"raises": subprocess.TimeoutExpired("docker", 1)}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self.assertRaises(autostart.Refused):
+                self.read(**kwargs)

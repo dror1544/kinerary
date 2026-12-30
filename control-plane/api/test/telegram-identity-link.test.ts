@@ -1392,6 +1392,40 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.telegram_identity_prompts WHERE trip_id = $1 AND state = 'declined'", [w.tripId])).rows[0].n, 1);
   });
 
+  test("a removed trip: a question already out claims nobody, by its button, a typed name or its start link", async () => {
+    // What the teardown leaves: every chat binding closed, the trip marked, its slug retired. Each way in is driven on a live trip
+    // first, so a refusal below is the removal's doing and not a way in that never worked.
+    const remove = async (w: World) => {
+      await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'trip_destroyed' WHERE trip_id = $1", [w.tripId]);
+      await pool.query("UPDATE control_plane.trips SET deletion_requested_at = now(), slug = 'retired-' || slug || '-20261230' WHERE id = $1", [w.tripId]);
+    };
+    const privately = (user: string, text: string) => ({ update_id: ++updateId, message: { message_id: ++updateId, chat: { id: user, type: "private" }, from: { id: user, first_name: "X" }, text } }) as unknown as TelegramUpdate;
+    const ways: Array<[string, (w: World, user: string) => Promise<() => Promise<unknown>>]> = [
+      ["button", async (w, user) => { const q = await asked(w, user); return () => act(w, tapUpdate(user, buttonFor(q, "Lee").data!)); }],
+      ["typed name", async (w, user) => { await asked(w, user); return () => act(w, privately(user, "Lee")); }],
+      ["start link", async (w, user) => {
+        await say(w, user);
+        const token = /start=ident_([a-f0-9]{16})/.exec(w.tg.last(w.group)!.buttons[0]!.url!)![1]!;
+        return async () => {
+          w.tg.privateOk.add(user);
+          await act(w, privately(user, `/start ident_${token}`));
+          const shown = w.tg.last(user);
+          if (shown && shown.buttons.length > 0) await act(w, tapUpdate(user, buttonFor(shown, "Lee").data!));
+        };
+      }],
+    ];
+    for (const [label, open] of ways) {
+      for (const removed of [false, true]) {
+        const w = await world();
+        const user = nextId();
+        const answer = await open(w, user);
+        if (removed) await remove(w);
+        await answer();
+        assert.deepEqual([(await links(w.tripId)).length, w.site.idOf("lee")], removed ? [0, null] : [1, user], `${label}, removed=${removed}`);
+      }
+    }
+  });
+
   test("a typed word is never taken from a chat that is routed to a trip, with no open question, or with a command", async () => {
     const w = await world();
     const user = nextId();

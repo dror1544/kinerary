@@ -545,7 +545,8 @@ As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the poi
 - **Giving up** sets the state `close_failed` (new), which nothing claims. One `operator_trip_deletion_failed` notice
   (ids, step, code) and one `trip_deletion_failed` message to the owner are queued: the owner's verified Telegram
   identity, else the Telegram chat the owner's own interview was held in, else nobody (logged `owner_not_told`). A
-  chat whose organizer link the owner unlinked or replaced is skipped. Never WhatsApp.
+  chat whose organizer link the owner unlinked or replaced is skipped. Never WhatsApp. For `not_owner` the requester
+  does not own the trip, so only the operator notice is queued.
   An operator sends it round again by setting the row back to `requested` (`docs/control-plane-vm-deployment.md`).
 - **Success** is exit 0, `ok`, this request, and every step of the close listed once each, in the host's order, done
   or nothing to do: `closed`, `closed_at`, and `purge_after` seven days later, with a `trip.deletion_closed` audit row.
@@ -554,6 +555,18 @@ As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the poi
   up. For a removed trip, making, inspecting and redeeming an invite answer as for an unknown one.
 - **A removed trip** (marked and its slug retired) is not in `GET /v1/trips` and its trip password signs nobody in.
   The owner's "being removed" row is S5's; `GET /v1/trips/:id` is unchanged.
+- **The interview, once a trip is marked:** no interview link is issued or replaced, and none starts an interview (web,
+  deep link, the bot's bind route, an approved second account); the answer is the existing `TRIP_NOT_DRAFT` (an
+  approval is answered as no longer applicable), and a refused start does not spend the link. An interview already running goes on until the database step closes it: the
+  host's quiet wait is for other trips' interviews only, and nothing a confirmation writes can start a build. The mark
+  stays after a given-up request, so the refusal does too.
+- **The interview, once a trip is removed:** the database step revokes the unused interview links (both callers of the
+  teardown; rows kept). The bot's bind route gives a removed trip's chat row to the next trip, so the chat can start an
+  interview for another one; the teardown does not write that row. Every session token answers as an
+  unknown token does, on every route. By chat: no interview is left live, so a message from that chat is no interview
+  turn, and the agent's read and writes, the confirm and the source-document save find no session. A pending request to
+  approve a second Telegram account has no open link left and is answered as no longer open.
+- **The autostart switch** (`scripts/trip-autostart.py --on`) refuses a marked trip.
 - **A name is not given to another trip** while a trip that held it has a request with no `closed_at`.
 - One run is synchronous on the worker's idle loop, so a build queued during it waits, up to the interviewer's hour.
 

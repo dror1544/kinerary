@@ -3012,7 +3012,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const invite = invites.rows[0];
     if (!invite || invite.state !== "unused") return reply.code(404).send({ error: "NOT_FOUND" });
     if (invite.expires_at.getTime() < Date.now()) {
-      await deps.db.query("UPDATE control_plane.site_invites SET state = 'expired', updated_at = now() WHERE id = $1", [invite.id]);
+      // Only from `unused`: a revoke that landed since the read above stands.
+      await deps.db.query("UPDATE control_plane.site_invites SET state = 'expired', updated_at = now() WHERE id = $1 AND state = 'unused'", [invite.id]);
       return reply.code(410).send({ error: "INVITE_EXPIRED" });
     }
     // Stable across a rolled-back redemption: the runtime may already have
