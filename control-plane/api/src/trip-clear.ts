@@ -1513,6 +1513,14 @@ export async function restoreFromArchive(db: pg.Pool, archiveId: string): Promis
 
     // Restored in place: rows `executeClear` only mutated, by id.
     for (const row of (payload.trips ?? []) as Record<string, unknown>[]) {
+      // A name is not free while a trip that held it has a removal that has not finished closing: what is left on the
+      // host is keyed by that name. The worker's slug allocation applies the same rule.
+      const held = await client.query(
+        `SELECT 1 FROM control_plane.trips t JOIN control_plane.trip_deletion_requests q ON q.trip_id = t.id
+          WHERE t.id <> $1 AND t.slug ~ $2 AND q.closed_at IS NULL`,
+        [row.id, `^retired-${String(row.slug).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9]{8}(-[0-9]+)?$`],
+      );
+      if (held.rowCount) throw new Error(`the name ${String(row.slug)} belongs to a trip deletion that has not finished`);
       await client.query(
         "UPDATE control_plane.trips SET slug = $2, lifecycle_state = $3 WHERE id = $1",
         [row.id, row.slug, row.lifecycle_state],

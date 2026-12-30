@@ -85,8 +85,8 @@ export async function issueEnrollment(
     await client.query("BEGIN");
 
     // Verify the trip exists in 'draft' and the user is an active owner.
-    const tripRow = await client.query<{ lifecycle_state: string }>(
-      `SELECT t.lifecycle_state
+    const tripRow = await client.query<{ lifecycle_state: string; removal_asked: boolean }>(
+      `SELECT t.lifecycle_state, t.deletion_requested_at IS NOT NULL AS removal_asked
        FROM control_plane.trips t
        JOIN control_plane.trip_memberships m ON m.trip_id = t.id
        JOIN control_plane.users u ON u.id = m.user_id
@@ -99,7 +99,9 @@ export async function issueEnrollment(
       return { ok: false, reason: "NOT_OWNER" };
     }
     const paused = await pausedInterviewSessionId(client, tripId);
-    if (!linkable(trip.lifecycle_state, paused)) {
+    // No new link for a trip its owner asked to remove, so none can outlive the removal. Read without a lock on the trip:
+    // `startSessionInTx` asks again under one, so a link issued beside the request still starts nothing.
+    if (trip.removal_asked || !linkable(trip.lifecycle_state, paused)) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "TRIP_NOT_DRAFT" };
     }
@@ -292,8 +294,8 @@ export async function replaceEnrollment(
     const row = await client.query<{ state: string; expires_at: Date }>(
       `SELECT state, expires_at FROM control_plane.interview_enrollments
        WHERE id=$1 AND trip_id=$2 FOR UPDATE`, [expectedEnrollmentId, tripId]);
-    const trip = await client.query<{ lifecycle_state: string }>(
-      `SELECT t.lifecycle_state FROM control_plane.trips t
+    const trip = await client.query<{ lifecycle_state: string; removal_asked: boolean }>(
+      `SELECT t.lifecycle_state, t.deletion_requested_at IS NOT NULL AS removal_asked FROM control_plane.trips t
        JOIN control_plane.trip_memberships m ON m.trip_id=t.id
        JOIN control_plane.users u ON u.id=m.user_id
        WHERE t.id=$1 AND m.user_id=$2 AND m.role='owner' AND m.status='active'
@@ -305,7 +307,7 @@ export async function replaceEnrollment(
     if (!row.rows[0] || row.rows[0].state !== "issued" || row.rows[0].expires_at.getTime() <= Date.now()) {
       return await refuse("ENROLLMENT_NOT_REPLACEABLE");
     }
-    if (!linkable(trip.rows[0].lifecycle_state, await pausedInterviewSessionId(client, tripId))) return await refuse("TRIP_NOT_DRAFT");
+    if (trip.rows[0].removal_asked || !linkable(trip.rows[0].lifecycle_state, await pausedInterviewSessionId(client, tripId))) return await refuse("TRIP_NOT_DRAFT");
     // A LIVE or confirmed interview is what a replacement would disturb. A closed one is paused, not started (#513):
     // this is the same fact the portal's `has_interview` reads, which is what keeps `recoverable` and this route agreeing.
     const sessions = await client.query(

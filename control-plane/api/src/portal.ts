@@ -13,7 +13,7 @@ import {
 } from "./portal-email-auth.js";
 import { pickLanguage } from "./portal-email-templates.js";
 import { generatePlan, retryProvision } from "./planner.js";
-import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
+import { REMOVED_BY_OWNER_SQL, RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { FULL_SIGN_IN_REQUIRED, isFullSignInMethod, readSignInMethod, type SignInMethod } from "./sign-in-method.js";
 import { previewDeletion, shownTripName } from "./trip-deletion.js";
 import { requestDeletion } from "./trip-deletion-request.js";
@@ -1687,10 +1687,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId) || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(runtimeUsername) || password.length < 8 || password.length > 128) {
       return reply.code(400).send({ error: "INVALID_REQUEST" });
     }
+    // A removed trip's password rows stay until the purge; they sign nobody in, and the answer is the wrong-password one.
     const result = await deps.db.query<{ user_id: string; password_hash: string }>(
       `SELECT c.user_id, c.password_hash
        FROM control_plane.web_password_credentials c
        JOIN control_plane.users u ON u.id = c.user_id AND u.status = 'active'
+       JOIN control_plane.trips t ON t.id = c.trip_id AND NOT ${REMOVED_BY_OWNER_SQL}
        WHERE c.trip_id = $1 AND c.runtime_username = $2`,
       [tripId, runtimeUsername],
     );
@@ -1930,10 +1932,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // list the Mini App shows; an organizer's also include the trips they run.
       // A Telegram-minted session sees only the trips its Telegram account is
       // linked to (portal-scope.ts): the filter is in the query, not after it.
-      `SELECT trip_id AS id, dashboard_access FROM control_plane.trip_memberships
-        WHERE user_id = $1 AND status = 'active' AND (dashboard_access = true OR runtime_access = true)
-          AND ($2::text[] IS NULL OR trip_id = ANY($2::text[]))
-        ORDER BY created_at DESC`,
+      `SELECT m.trip_id AS id, m.dashboard_access FROM control_plane.trip_memberships m
+         JOIN control_plane.trips t ON t.id = m.trip_id
+        WHERE m.user_id = $1 AND m.status = 'active' AND (m.dashboard_access = true OR m.runtime_access = true)
+          AND ($2::text[] IS NULL OR m.trip_id = ANY($2::text[]))
+          AND NOT ${REMOVED_BY_OWNER_SQL}
+        ORDER BY m.created_at DESC`,
       [user.id, user.scope ? [...user.scope.tripIds] : null]);
     // Full detail only where the caller runs the trip; a runtime-only member gets the summary.
     return { trips: (await Promise.all(rows.rows.map((row) => row.dashboard_access ? tripDetail(deps, row.id, user.id, linkView(user)) : memberTripSummary(deps, row.id, user.id, linkView(user).labels)))).filter(Boolean) };
@@ -2885,6 +2889,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const tripId = (request.params as { id?: string }).id ?? "";
     const member = await membership(deps, tripId, user.id);
     if (!member || !["owner", "organizer"].includes(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    // A trip its owner asked to remove takes no new invite. Once it is removed it answers as a trip that is not the caller's.
+    // The insert below reads the mark again, under a lock, so a request arriving in between still leaves no invite.
+    const refuseForRemoval = async (): Promise<boolean> => {
+      const found = await deps.db.query<{ asked: boolean; removed: boolean }>(
+        `SELECT t.deletion_requested_at IS NOT NULL AS asked, ${REMOVED_BY_OWNER_SQL} AS removed FROM control_plane.trips t WHERE t.id = $1`, [tripId]);
+      if (!found.rows[0]?.asked) return false;
+      reply.code(found.rows[0].removed ? 404 : 409).send({ error: found.rows[0].removed ? "NOT_FOUND" : "DELETION_REQUESTED" });
+      return true;
+    };
+    if (await refuseForRemoval()) return reply;
     const body = request.body as Record<string, unknown>;
     const displayName = typeof body.displayName === "string" ? body.displayName.trim().slice(0, 120) : "";
     const runtimeUsername = typeof body.runtimeUsername === "string" ? body.runtimeUsername.toLowerCase().trim() : "";
@@ -2899,11 +2913,14 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const token = base64url(32);
     const inviteId = opaque("invite");
     try {
-      await deps.db.query(
+      const made = await deps.db.query(
         `INSERT INTO control_plane.site_invites(id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'unused', now() + interval '7 days')`,
+         SELECT $1, t.id, $3, $4, $5, $6, 'unused', now() + interval '7 days'
+           FROM control_plane.trips t WHERE t.id = $2 AND t.deletion_requested_at IS NULL
+           FOR SHARE OF t`,
         [inviteId, tripId, user.id, displayName, runtimeUsername, sha256(token)],
       );
+      if (!made.rowCount) return (await refuseForRemoval()) ? reply : reply.code(404).send({ error: "NOT_FOUND" });
     } catch (error) {
       if ((error as { code?: string }).code === "23505") return reply.code(409).send({ error: "INVITE_ALREADY_EXISTS" });
       throw error;
@@ -2957,7 +2974,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (typeof token !== "string") return reply.code(400).send({ error: "INVALID_REQUEST" });
     const result = await deps.db.query(
       `SELECT i.id, i.intended_display_name, i.runtime_username, i.state, i.expires_at,
-              t.title, t.destination_label FROM control_plane.site_invites i JOIN control_plane.trips t ON t.id = i.trip_id
+              t.title, t.destination_label FROM control_plane.site_invites i
+         JOIN control_plane.trips t ON t.id = i.trip_id AND NOT ${REMOVED_BY_OWNER_SQL}
        WHERE i.token_digest = $1`, [sha256(token)]);
     const row = result.rows[0];
     if (!row) return reply.code(404).send({ error: "NOT_FOUND" });
@@ -2988,11 +3006,14 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     }
     const invites = await deps.db.query<{
       id: string; trip_id: string; intended_display_name: string; runtime_username: string; state: string; expires_at: Date;
-    }>("SELECT id, trip_id, intended_display_name, runtime_username, state, expires_at FROM control_plane.site_invites WHERE token_digest = $1", [sha256(token)]);
+    }>(`SELECT i.id, i.trip_id, i.intended_display_name, i.runtime_username, i.state, i.expires_at FROM control_plane.site_invites i
+          JOIN control_plane.trips t ON t.id = i.trip_id AND NOT ${REMOVED_BY_OWNER_SQL}
+         WHERE i.token_digest = $1`, [sha256(token)]);
     const invite = invites.rows[0];
     if (!invite || invite.state !== "unused") return reply.code(404).send({ error: "NOT_FOUND" });
     if (invite.expires_at.getTime() < Date.now()) {
-      await deps.db.query("UPDATE control_plane.site_invites SET state = 'expired', updated_at = now() WHERE id = $1", [invite.id]);
+      // Only from `unused`: a revoke that landed since the read above stands.
+      await deps.db.query("UPDATE control_plane.site_invites SET state = 'expired', updated_at = now() WHERE id = $1 AND state = 'unused'", [invite.id]);
       return reply.code(410).send({ error: "INVITE_EXPIRED" });
     }
     // Stable across a rolled-back redemption: the runtime may already have
@@ -3004,6 +3025,10 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     try {
       await client.query("BEGIN");
       const locked = await client.query("SELECT state FROM control_plane.site_invites WHERE id = $1 FOR UPDATE", [invite.id]);
+      // Asked again in a statement of its own: the lock above may have waited for the close that removed the trip, which
+      // revoked this invite in the same transaction. A removed trip's invite is unknown, not "already used".
+      const gone = await client.query(`SELECT 1 FROM control_plane.trips t WHERE t.id = $1 AND ${REMOVED_BY_OWNER_SQL}`, [invite.trip_id]);
+      if (gone.rowCount) { await client.query("ROLLBACK"); return reply.code(404).send({ error: "NOT_FOUND" }); }
       if (locked.rows[0]?.state !== "unused") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "INVITE_ALREADY_USED" }); }
       if (!signedIn) await client.query("INSERT INTO control_plane.users(id, status, display_name) VALUES ($1, 'active', $2)", [userId, invite.intended_display_name]);
       // The runtime adapter is idempotent by invite id. Holding the invite row

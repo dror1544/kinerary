@@ -1950,6 +1950,9 @@ class ProvisionerWorker:
         Commits in its own transaction so the slug survives a later deploy
         failure — a retry then reuses the same slug instead of allocating a new
         one on every attempt. Returns the slug to deploy under.
+
+        A name is also taken while a trip that held it has a deletion that has not
+        finished closing: what is left to remove on the host is keyed by that name.
         """
         if not current_slug.startswith(DRAFT_SLUG_PREFIX):
             return current_slug
@@ -1960,8 +1963,12 @@ class ProvisionerWorker:
                 for attempt in range(SLUG_COLLISION_LIMIT):
                     candidate = base if attempt == 0 else f"{base}-{attempt + 1}"
                     cur.execute(
-                        "SELECT 1 FROM control_plane.trips WHERE slug = %s AND id <> %s",
-                        (candidate, trip_id),
+                        "SELECT 1 FROM control_plane.trips WHERE slug = %s AND id <> %s "
+                        "UNION ALL "
+                        "SELECT 1 FROM control_plane.trips t "
+                        "  JOIN control_plane.trip_deletion_requests q ON q.trip_id = t.id "
+                        " WHERE t.slug ~ %s AND q.closed_at IS NULL",
+                        (candidate, trip_id, f"^retired-{re.escape(candidate)}-[0-9]{{8}}(-[0-9]+)?$"),
                     )
                     if cur.fetchone() is not None:
                         continue
@@ -2612,12 +2619,17 @@ class ProvisionerWorker:
         list changed needs a re-provision, not this.
         """
         with psycopg.connect(self._db_url, row_factory=dict_row) as conn:
+            # FOR KEY SHARE holds off a deletion request (which takes FOR UPDATE and answers "busy") until the
+            # companion is attached and this transaction ends, so none is built for a trip being removed.
             trip = conn.execute(
-                "SELECT slug, lifecycle_state, companion_intro FROM control_plane.trips WHERE id = %s",
+                "SELECT slug, lifecycle_state, companion_intro, deletion_requested_at FROM control_plane.trips "
+                "WHERE id = %s FOR KEY SHARE",
                 (trip_id,),
             ).fetchone()
             if not trip:
                 raise ValueError(f"trip {trip_id!r} not found")
+            if trip["deletion_requested_at"] is not None:
+                raise ValueError(f"trip {trip_id!r} is marked for deletion")
             if trip["lifecycle_state"] != "ready_private":
                 raise ValueError(f"trip {trip_id!r} is {trip['lifecycle_state']}, not ready_private")
             job = conn.execute(

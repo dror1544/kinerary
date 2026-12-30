@@ -22,6 +22,7 @@ recorder, and `subprocess.run` and `urllib` raise if anything reaches them unpla
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -54,7 +55,7 @@ SENTINELS = {"slug": "sentinel-slug-zq9", "profile": "sentinelprofilezq9", "chat
 
 OPEN = {"id": RID, "trip_id": TID, "choice": "remove_all", "state": "closing", "sign_in_method": "password",
         "running_now": False, "safe_word_confirmed": False, "confirmed": True, "claimed": True, "lease_live": True,
-        "by_owner": True, "trip_marked": True, "build_active": False}
+        "by_owner": True, "trip_marked": True, "build_active": False, "rollout_active": False}
 
 
 class FakeDb:
@@ -63,7 +64,8 @@ class FakeDb:
     def __init__(self, *, request=None, lifecycle="provisioning_approved", slug="sentinel-slug-zq9", bound="", shared=0,
                  bindings=1, tokens=0, codes=0, groups=(), language="en", busy=(), pin_error=None, no_request=False,
                  trip_id=TID, links=(0, 0, 0), links_error=None, profile_named=0, slug_held=0, job_succeeded=0, hermes_profile="",
-                 jobs_total=None):
+                 jobs_total=None, invites=0, enrollments=0):
+        self.invites, self.enrollments = invites, enrollments
         self.request = None if no_request else {**OPEN, "trip_id": trip_id, **(request or {})}
         self.trip = {"id": trip_id, "slug": slug, "lifecycle_state": lifecycle}
         self.bound, self.shared, self.bindings, self.tokens, self.codes = bound, shared, bindings, tokens, codes
@@ -107,6 +109,10 @@ class FakeDb:
             return "t"
         if "FROM control_plane.chat_binding_codes" in sql and "count(*)" in sql:
             return str(self.codes)
+        if "FROM control_plane.site_invites" in sql and "count(*)" in sql:
+            return str(self.invites)
+        if "FROM control_plane.interview_enrollments" in sql and "count(*)" in sql:
+            return str(self.enrollments)
         if "SELECT chat_id FROM control_plane.telegram_chat_bindings" in sql:
             return "\n".join(self.groups)
         if "companion_intro ->> 'language'" in sql:
@@ -314,6 +320,8 @@ class RefusedBeforeAnyStep(HostCase):
             ("trip_not_marked", dict(request={"trip_marked": False})),
             ("build_active", dict(request={"build_active": True})),
             ("build_active", dict(request={"build_active": None})),
+            ("rollout_active", dict(request={"rollout_active": True})),
+            ("rollout_active", dict(request={"rollout_active": None})),
         ]
         for reason, kwargs in cases:
             with self.subTest(reason=reason, case=kwargs):
@@ -403,7 +411,7 @@ class TheAnswer(HostCase):
         (self.tmp / "profiles" / "sentinelprofilezq9").mkdir(exist_ok=True)
         (self.tmp / "trips" / SENTINELS["slug"]).mkdir(exist_ok=True)
         events: list[str] = []
-        db = FakeDb(slug=SENTINELS["slug"], bound=SENTINELS["profile"], tokens=1, codes=1, **db_kwargs)
+        db = FakeDb(slug=SENTINELS["slug"], bound=SENTINELS["profile"], tokens=1, codes=1, invites=1, enrollments=1, **db_kwargs)
         return events, db
 
     def test_a_built_trip_answers_one_json_object_with_a_result_per_step(self):
@@ -419,7 +427,9 @@ class TheAnswer(HostCase):
             self.assertRegex(step["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
         self.assertEqual(result.answer["failed_step"], None)
         self.assertEqual((result.answer["request_id"], result.answer["phase"]), (RID, "close"))
-        self.assertEqual(result.steps["database"]["counts"], {"bindings": 1, "group_tokens": 1, "whatsapp_codes": 1})
+        self.assertEqual(result.steps["database"]["counts"],
+                         {"bindings": 1, "group_tokens": 1, "whatsapp_codes": 1, "site_invites": 1,
+                          "interview_links": 1})
         self.assertEqual(result.steps["allowlist"]["result"], "done")
         # the order the module runs, observed: the allowlist before the profile, the pin before both
         self.assertLess(events.index("pin"), events.index("allowlist"))
@@ -1107,6 +1117,117 @@ class AgainstPostgres(HostCase):
                           "VALUES ('job_abcdefgh12', %s, 'plan_abcdefgh12', 'cleanup', 'k', 'corr_abcdefgh12', 'waiting')", (TID,))
         result, _ = self.real_run(sender=lambda: (lambda chat, text: None))
         self.assertEqual(result.code, 0, result.stdout)
+
+    # a rollout in progress (the other half of trip-rollout.py's own check of the removal mark)
+
+    def add_rollout(self, *, trip_id=TID, started="now()", result="running"):
+        self.conn.execute("INSERT INTO control_plane.releases (id, source_revision, artifact_digest, application_schema, "
+                          "data_schema_min, data_schema_max, status) VALUES ('rls_abcdefgh12', %s, %s, 1, 1, 1, 'candidate') "
+                          "ON CONFLICT DO NOTHING", ("a" * 40, "sha256:" + "1" * 64))
+        self.conn.execute(
+            f"INSERT INTO control_plane.trip_rollouts (id, trip_id, to_release_id, steps, result, actor, plan_digest, started_at, finished_at) "
+            f"VALUES ('rollout_' || substr(md5(random()::text), 1, 16), %s, 'rls_abcdefgh12', '[\"site\"]', %s, 'cli:test', %s, {started}, "
+            f"CASE WHEN %s = 'running' THEN NULL ELSE now() END)", (trip_id, result, "sha256:" + "2" * 64, result))
+
+    def test_a_rollout_in_progress_is_refused_with_nothing_changed(self):
+        self.add_rollout()
+        result, _ = self.real_run()
+        self.assertRefused(result, "rollout_active")
+        self.assertEqual(self.count("SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = %s AND closed_at IS NULL", TID), 5)
+        self.assertEqual(self.count("SELECT slug FROM control_plane.trips WHERE id = %s", TID), "sentinel-slug-zq9")
+
+    def test_a_finished_rollout_an_abandoned_one_and_another_trips_do_not_hold_the_close_back(self):
+        for label, kwargs in (("finished", dict(result="ok")), ("older than the rollout's own limit", dict(started="now() - interval '5 hours'")),
+                              ("another trip's", dict(trip_id="trip_otherother1"))):
+            with self.subTest(label):
+                self.reseed()
+                self.add_rollout(**kwargs)
+                result, _ = self.real_run(sender=lambda: (lambda chat, text: None))
+                self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_a_rollout_that_appears_while_the_close_runs_stops_it_before_the_next_step(self):
+        sent = []
+
+        def make_sender():
+            def send(chat, text):
+                if not sent:
+                    self.add_rollout()
+                sent.append(chat)
+            return send
+
+        result, _ = self.real_run(sender=make_sender)
+        self.assertEqual(result.code, 1, result.stdout + result.stderr)
+        self.assertEqual(result.answer["failed_step"], "database")
+        self.assertEqual(result.steps["database"]["code"], "request_not_valid")
+        self.assertEqual(self.count("SELECT slug FROM control_plane.trips WHERE id = %s", TID), "sentinel-slug-zq9")
+
+    # site invites
+
+    def add_invite(self, ident, state, *, trip_id=TID):
+        self.conn.execute(
+            "INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, "
+            "state, expires_at, redeemed_at) VALUES (%s, %s, 'user_owner0001', 'n', %s, %s, %s, now() + interval '7 days', "
+            "CASE WHEN %s = 'redeemed' THEN now() END)",
+            (ident, trip_id, ident.replace("_", "-"), "sha256:" + hashlib.sha256(ident.encode()).hexdigest(), state, state))
+
+    def test_the_close_revokes_the_trips_outstanding_site_invites_and_keeps_every_row(self):
+        for ident, state, trip_id in (("invite_unused000001", "unused", TID), ("invite_redeemed0001", "redeemed", TID),
+                                      ("invite_expired00001", "expired", TID), ("invite_othertrip001", "unused", "trip_otherother1")):
+            self.add_invite(ident, state, trip_id=trip_id)
+        result, _ = self.real_run(sender=lambda: (lambda chat, text: None))
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual(result.steps["database"]["counts"]["site_invites"], 1)
+        self.assertEqual(dict(self.conn.execute("SELECT id, state FROM control_plane.site_invites").fetchall()),
+                         {"invite_unused000001": "revoked", "invite_redeemed0001": "redeemed",
+                          "invite_expired00001": "expired", "invite_othertrip001": "unused"})
+
+    def test_an_invite_alone_is_work_for_the_database_step_on_a_later_run(self):
+        first, _ = self.real_run(sender=lambda: (lambda chat, text: None))
+        self.assertEqual(first.code, 0, first.stdout + first.stderr)
+        self.add_invite("invite_late00000001", "unused")
+        second, _ = self.real_run()
+        self.assertEqual(second.code, 0, second.stdout + second.stderr)
+        self.assertEqual((second.steps["database"]["result"], second.steps["database"]["counts"]["site_invites"]), ("done", 1))
+        self.assertEqual(self.count("SELECT state FROM control_plane.site_invites WHERE id = 'invite_late00000001'"), "revoked")
+
+    # the mark, as trip-autostart.py asks for it
+
+    def test_the_autostart_mark_query_runs_on_the_real_schema(self):
+        spec = importlib.util.spec_from_file_location("trip_autostart_mark", ROOT / "scripts" / "trip-autostart.py")
+        autostart = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(autostart)
+        asked = lambda slug: self.count(autostart.MARK_SQL.format(slug=slug))
+        self.assertEqual((asked("sentinel-slug-zq9"), asked("other-trip"), asked("no-such-trip")), (1, 0, 0))
+
+    # interview links
+
+    def add_enrollment(self, ident, state, *, trip_id=TID):
+        self.conn.execute(
+            "INSERT INTO control_plane.interview_enrollments (id, trip_id, user_id, token_digest, state, expires_at) "
+            "VALUES (%s, %s, 'user_owner0001', %s, %s, now() + interval '7 days')",
+            (ident, trip_id, "sha256:" + hashlib.sha256(ident.encode()).hexdigest(), state))
+
+    def enrollment_states(self):
+        return dict(self.conn.execute("SELECT id, state FROM control_plane.interview_enrollments").fetchall())
+
+    def test_the_close_revokes_the_unused_interview_links_and_keeps_every_row(self):
+        for ident, state, trip_id in (("enrl_issued000001", "issued", TID), ("enrl_consumed00001", "consumed", TID),
+                                      ("enrl_expired000001", "expired", TID), ("enrl_othertrip00001", "issued", "trip_otherother1")):
+            self.add_enrollment(ident, state, trip_id=trip_id)
+        result, _ = self.real_run(sender=lambda: (lambda chat, text: None))
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual(result.steps["database"]["counts"]["interview_links"], 1)
+        self.assertEqual(self.enrollment_states(), {"enrl_issued000001": "revoked", "enrl_consumed00001": "consumed",
+                                                    "enrl_expired000001": "expired", "enrl_othertrip00001": "issued"})
+
+    def test_an_interview_link_alone_is_work_for_the_database_step_on_a_later_run(self):
+        first, _ = self.real_run(sender=lambda: (lambda chat, text: None))
+        self.assertEqual(first.code, 0, first.stdout + first.stderr)
+        self.add_enrollment("enrl_late00000001", "issued")
+        second, _ = self.real_run()
+        self.assertEqual(second.code, 0, second.stdout + second.stderr)
+        self.assertEqual((second.steps["database"]["result"], second.steps["database"]["counts"]["interview_links"]), ("done", 1))
+        self.assertEqual(self.enrollment_states()["enrl_late00000001"], "revoked")
 
     # the owner's Telegram links and everything else the database step ends
 

@@ -157,6 +157,44 @@ class Sql:
         return self.run(text, **values)
 
 
+class HeldRemovalRequest:
+    """A second connection doing what the control plane's deletion request does: it locks the trip's row FOR UPDATE,
+    sets the mark, and does not commit until told to. It commits by itself after `at_most` seconds, so that a rollout
+    that wrongly waits for it cannot hang the suite."""
+
+    def __init__(self, psql: Sql, slug: str, *, at_most: float = 20) -> None:
+        self.proc = subprocess.Popen(psql.argv + ["-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-v", f"slug={slug}"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=psql.env)
+        self.done = threading.Lock()
+        self.proc.stdin.write(
+            "BEGIN;\n"
+            "SELECT 1 FROM control_plane.trips t WHERE t.slug = :'slug' FOR UPDATE OF t;\n"
+            "UPDATE control_plane.trips SET deletion_requested_at = now() WHERE slug = :'slug';\n"
+            "SELECT 'held';\n")
+        self.proc.stdin.flush()
+        line = ""
+        while line.strip() != "held":
+            line = self.proc.stdout.readline()
+            if not line:
+                raise AssertionError(f"the second connection did not take the lock: {self.proc.stderr.read()[-500:]}")
+        self.timer = threading.Timer(at_most, self.commit)
+        self.timer.start()
+
+    def commit(self) -> None:
+        with self.done:
+            if self.proc.stdin.closed:
+                return
+            self.proc.stdin.write("COMMIT;\n")
+            self.proc.stdin.close()
+            self.proc.wait(timeout=60)
+
+    def close(self) -> None:
+        self.timer.cancel()
+        self.commit()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+
 # ── fake programs: the deploy command, the bridge restart, the hostname check ─────────────────────────
 
 FAKE_DEPLOY = r'''
@@ -1233,6 +1271,29 @@ class Ac2Refusals(DatabaseCase):
         doc = json.loads(path.read_text())
         self.assertEqual([ok], [t["slug"] for t in doc["trips"]])
         self.assertEqual([bad], [r["slug"] for r in doc["refused"]])
+
+    def mark_for_deletion(self, slug):
+        self.rig.sql.run("UPDATE control_plane.trips SET deletion_requested_at = now() WHERE slug = :'slug'", slug=slug)
+
+    def test_a_trip_its_owner_asked_to_remove_is_refused_at_plan(self):
+        slug = self.rig.trip("a")
+        self.mark_for_deletion(slug)
+        code, out, _, path, _ = self.rig.plan(self.rig.r2, [slug])
+        self.assertEqual(1, code)
+        self.assertIn("deletion", json.loads(path.read_text())["refused"][0]["reason"])
+
+    def test_a_trip_marked_after_the_plan_is_refused_at_execute_and_nothing_runs(self):
+        slug = self.rig.trip("a")
+        code, _, _, path, digest = self.rig.plan(self.rig.r2, [slug])
+        self.assertEqual(0, code)
+        self.mark_for_deletion(slug)
+        code, out, _ = self.rig.execute(path, digest)
+        self.assertEqual(1, code)
+        self.assertIn("REFUSED", out)
+        self.assertIn("deletion", out)
+        self.assertEqual([], self.rig.log("deploy.log"))
+        self.assertEqual([], self.rig.log("bridge.log"))
+        self.assertEqual([], self.rig.rollouts(slug))
 
     def test_a_vmid_that_is_now_another_container_is_refused(self):
         slug = self.rig.trip("a")
@@ -3011,6 +3072,100 @@ class VmContainerRollout(DatabaseCase):
             code, out, err, _, _ = self.rig.plan(self.rig.r2, [slug], "site")
         self.assertEqual(1, code)
         self.assertIn("TRIP_CONTAINER_SSH_USER", out)
+
+    # -- against the owner's removal request (Sprint 10): the row that says "running" is opened only for an unmarked trip
+
+    def mark(self, slug):
+        self.rig.sql.run("UPDATE control_plane.trips SET deletion_requested_at = now() WHERE slug = :'slug'", slug=slug)
+
+    def approved(self, slug):
+        code, out, err, path, digest = self.rig.plan(self.rig.r2, [slug], "site")
+        self.assertEqual(0, code, out + err)
+        return ["execute", "--plan-file", str(path), "--plan-digest", digest]
+
+    def assertStoppedBeforeAnyStep(self, slug, code, out, err):
+        self.assertEqual(1, code, out + err)
+        self.assertIn("REFUSED", out)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn("deploy", self.verbs())
+        self.assertNotIn("site ...", out)
+        self.assertEqual(self.hex1, self.host.containers[slug]["image"])
+        self.assertEqual([], self.rig.rollouts(slug))
+
+    def test_a_removal_request_landing_between_the_read_and_the_row_stops_the_rollout_before_any_step(self):
+        slug = self.container_trip()
+        argv, real = self.approved(slug), rt.Db.run
+
+        def marked_first(db, sql, **values):
+            if sql == rt.OPEN_ROLLOUT_SQL:
+                self.mark(slug)
+            return real(db, sql, **values)
+
+        with mock.patch.object(rt.Db, "run", marked_first):
+            code, out, err = self.rig.run(argv, self.rig.env(**self.cmds))
+        self.assertStoppedBeforeAnyStep(slug, code, out, err)
+        self.assertIn("deletion", out)
+
+    def test_a_removal_request_that_holds_the_trip_is_waited_for_and_then_obeyed(self):
+        slug = self.container_trip()
+        argv = self.approved(slug)
+        holder = HeldRemovalRequest(self.rig.sql, slug)
+        self.addCleanup(holder.close)
+        seen_waiting = []
+
+        def commit_once_the_rollout_waits():
+            for _ in range(200):
+                waiting = self.rig.sql.run("SELECT count(*) FROM pg_stat_activity "
+                                           "WHERE datname = current_database() AND wait_event_type = 'Lock'")
+                if waiting != "0":
+                    seen_waiting.append(True)
+                    break
+                time.sleep(0.05)
+            holder.commit()
+
+        watcher = threading.Thread(target=commit_once_the_rollout_waits)
+        watcher.start()
+        code, out, err = self.rig.run(argv, self.rig.env(**self.cmds))
+        watcher.join()
+        self.assertTrue(seen_waiting, "the rollout never waited on the request's lock, so this proved nothing")
+        self.assertStoppedBeforeAnyStep(slug, code, out, err)
+        self.assertIn("deletion", out)
+
+    def test_a_trip_that_stays_locked_refuses_the_rollout_rather_than_hanging(self):
+        slug = self.container_trip()
+        argv = self.approved(slug)
+        self.assertIn("'10s'", rt.OPEN_ROLLOUT_SQL)
+        holder = HeldRemovalRequest(self.rig.sql, slug)
+        self.addCleanup(holder.close)
+        with mock.patch.object(rt, "OPEN_ROLLOUT_SQL", rt.OPEN_ROLLOUT_SQL.replace("'10s'", "'200ms'")):
+            code, out, err = self.rig.run(argv, self.rig.env(**self.cmds))
+        self.assertStoppedBeforeAnyStep(slug, code, out, err)
+        self.assertIn("is being changed", out)
+
+    def test_a_removal_request_after_the_row_finds_the_rollout_already_recorded_as_running(self):
+        slug = self.container_trip()
+        argv, real = self.approved(slug), rt.Executor.step_site
+        seen = []
+
+        def requested_during_the_step(executor, trip, rollout):
+            self.mark(slug)
+            seen.extend(r["result"] for r in self.rig.rollouts(slug))
+            return real(executor, trip, rollout)
+
+        with mock.patch.object(rt.Executor, "step_site", requested_during_the_step):
+            code, out, err = self.rig.run(argv, self.rig.env(**self.cmds))
+        self.assertEqual(["running"], seen, "the committed row is what holds the worker and the teardown command back")
+        self.assertEqual(0, code, out + err)
+
+    def test_a_database_from_before_the_mark_still_rolls_out(self):
+        slug = self.container_trip()
+        self.rig.sql.run("ALTER TABLE control_plane.trips RENAME COLUMN deletion_requested_at TO not_there_yet")
+        try:
+            code, out, err = self.rig.run(self.approved(slug), self.rig.env(**self.cmds))
+        finally:
+            self.rig.sql.run("ALTER TABLE control_plane.trips RENAME COLUMN not_there_yet TO deletion_requested_at")
+        self.assertEqual(0, code, out + err)
+        self.assertEqual(["ok"], [r["result"] for r in self.rig.rollouts(slug)])
 
     # -- the switches step
 

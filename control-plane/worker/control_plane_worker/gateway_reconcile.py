@@ -175,6 +175,8 @@ class GatewayFacts:
     trip_id: str | None = None
     slug: str | None = None              # the trip's slug, for the bridge check before a start
     retired: bool = False
+    #: The trip is marked for deletion (`trips.deletion_requested_at`): nothing may start it again.
+    deleting: bool = False
     pin: str | None = None               # 'on' | 'off' | 'teardown' | None - only a pin set FOR THIS TRIP
     #: 'cancelled' | 'postponed' | None: the trip's mark (`trips.disposition`). Any other value is not a mark.
     disposition: str | None = None
@@ -223,7 +225,7 @@ def decide(facts: GatewayFacts, now: datetime, policy: Policy = DEFAULT_POLICY) 
         return Decision("running", "INTERVIEWER")
     if facts.retired:
         return Decision("stopped", "RETIRED")
-    if facts.pin == "teardown":
+    if facts.deleting or facts.pin == "teardown":
         return Decision("stopped", "TEARDOWN")
     if facts.pin == "on":
         return Decision("running", "PIN_ON")
@@ -537,6 +539,7 @@ SELECT p.profile, t.id AS trip_id, t.slug,
        t.start_date::text AS start_date, t.end_date::text AS end_date,
        -- Read through to_jsonb so a database from before the column reads NULL (no mark) instead of failing the whole sweep.
        to_jsonb(t)->>'disposition' AS disposition,
+       to_jsonb(t)->>'deletion_requested_at' AS deletion_requested_at,
        t.plan_snapshot #>> '{meta,departure}' AS departure,
        t.plan_snapshot #>> '{meta,returnDate}' AS return_date,
        (EXISTS (SELECT 1 FROM org o JOIN dm ON dm.digest = o.digest AND dm.closed_at IS NULL AND dm.trip_id = t.id
@@ -582,6 +585,7 @@ def load_facts(conn: Any, now: datetime, interviewer_profile: str = INTERVIEWER_
         out.append(GatewayFacts(
             profile=row["profile"], kind="companion", trip_id=row["trip_id"], slug=row["slug"],
             retired=bool(row["retired"]), pin=row["pin"], disposition=row["disposition"],
+            deleting=row["deletion_requested_at"] is not None,
             start_date=parse_date(row["departure"]) or parse_date(row["start_date"]),
             end_date=parse_date(row["return_date"]) or parse_date(row["end_date"]),
             is_current=bool(row["is_current"]), warm_at=row["warm_at"],

@@ -45,8 +45,10 @@ STEP_ORDER = (
     ("database", "profile", "the profile is deleted after the trip is retired"),
     ("profile", "confirm down", "the last step confirms nothing came back"),
 )
-DB_REVOKES = ("expire_codes", "revoke_group_tokens")
+DB_REVOKES = ("expire_codes", "revoke_group_tokens", "revoke_site_invites", "revoke_enrollments")
 DB_AFTER = ("close_sessions", "close_whatsapp", "close_all_bindings", "clear_runtime_route", "rename_slug")
+#: The lock order `executeClear` and the redemption of an interview link take: tokens, enrollments, sessions, bindings, `trips` last.
+LOCK_ORDER = ("revoke_group_tokens", "revoke_enrollments", "close_sessions", "close_all_bindings", "rename_slug")
 
 
 def step_violations(names) -> list[str]:
@@ -58,6 +60,8 @@ def db_violations(names) -> list[str]:
     names = list(names)
     out = [f"{r!r} must come before {c!r}" for r in DB_REVOKES if r in names for c in DB_AFTER if c in names
            if names.index(r) >= names.index(c)]
+    out += [f"lock order: {a!r} must come before {b!r}" for a, b in zip(LOCK_ORDER, LOCK_ORDER[1:])
+            if a in names and b in names and names.index(a) >= names.index(b)]
     if "revoke_telegram_links" in names:
         out.append("the Telegram link revoke is not a statement of the database transaction: it deadlocked there (H3)")
     if "clear_pin" in names and names.index("clear_pin") != len(names) - 1:
@@ -96,6 +100,10 @@ class TheOrderAsData(unittest.TestCase):
         self.assertEqual(next(s for s in tm.STEPS if s.name == "telegram links").modes, ("request",))
         self.assertNotIn("revoke_telegram_links", tm.DB_ORDER, "a step of its own, not a statement of the database transaction")
 
+    def test_the_interview_link_revoke_runs_whether_or_not_the_slug_is_already_retired(self):
+        for retired in (False, True):
+            self.assertIn("revoke_enrollments", tm.db_statements(already_retired=retired), retired)
+
     def test_an_already_retired_slug_is_not_renamed_again(self):
         self.assertNotIn("rename_slug", tm.db_statements(already_retired=True))
 
@@ -120,6 +128,12 @@ class TheCheckerCanFail(unittest.TestCase):
             for close in DB_AFTER:
                 with self.subTest(revoke=revoke, close=close):
                     self.assertTrue(db_violations(swapped(names, revoke, close)))
+
+    def test_every_lock_order_pair_is_caught_when_swapped(self):
+        names = list(tm.db_statements(already_retired=False))
+        for a, b in zip(LOCK_ORDER, LOCK_ORDER[1:]):
+            with self.subTest(a=a, b=b):
+                self.assertTrue(db_violations(swapped(names, a, b)))
 
     def test_the_pin_clear_moving_up_is_caught(self):
         names = list(tm.db_statements(already_retired=False))
@@ -222,6 +236,8 @@ class WhatRuns(unittest.TestCase):
             markers = [
                 ("expire_codes", "UPDATE control_plane.chat_binding_codes SET state = 'expired'"),
                 ("revoke_group_tokens", "UPDATE control_plane.telegram_group_binding_tokens SET expires_at = now()"),
+                ("revoke_site_invites", "UPDATE control_plane.site_invites SET state = 'revoked'"),
+                ("revoke_enrollments", "UPDATE control_plane.interview_enrollments SET state = 'revoked'"),
                 ("close_sessions", "UPDATE control_plane.intake_sessions SET expired_at = now()"),
                 ("close_whatsapp", "AND platform = 'whatsapp'"),
                 ("close_all_bindings", "UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'trip_destroyed', transport_address = NULL, phone_last4 = NULL"),

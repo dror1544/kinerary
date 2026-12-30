@@ -29,11 +29,12 @@ export const profile = validateArchitectureProfile({
 export interface Sess { cookie: string; csrf: string }
 
 /** The app, with an injectable clock (`PortalDependencies.clock`) so "running now" is deterministic. */
-export function makeApp(pool: pg.Pool, clock: { now: Date } = { now: new Date() }) {
+export function makeApp(pool: pg.Pool, clock: { now: Date } = { now: new Date() },
+  runtimeAccounts: PortalDependencies["runtimeAccounts"] = { participantExists: async () => true, provisionParticipant: async () => {} }) {
   const logs: string[] = [];
   const app = buildApp(profile, {
     portal: {
-      db: pool, runtimeAccounts: { participantExists: async () => true, provisionParticipant: async () => {} },
+      db: pool, runtimeAccounts,
       publicOrigin: ORIGIN, runtimeOrigin: "http://runtime.example.test", runtimeExchangeKey: "exchange-key",
       runtimeUpstreamHostSuffixes: ["internal"], telegramBotUsername: "kinerary_bot", sessionTtlSeconds: 3600,
       enrollmentTtlSeconds: 3600, approvalTtlSeconds: 3600, emailAuthLog: (line: string) => { logs.push(line); },

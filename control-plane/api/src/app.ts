@@ -4,6 +4,7 @@ import type pg from "pg";
 import type { ArchitectureProfile } from "./config.js";
 import { resolveTelegramCallbackRef, answerTelegramCallbackQuery } from "./adapters/telegram.js";
 import { issueEnrollment, verifyEnrollmentToken, type EnrollmentConfig } from "./enrollment.js";
+import { tripNotRemovedSql } from "./trip-retirement.js";
 import { digestTelegramId, verifyTelegramLogin, verifyTelegramWebhookSecret } from "./identity.js";
 import {
   startSession, getSession, submitAnswer, confirmIntake, getSessionStatus,
@@ -1622,14 +1623,23 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     const chatId = typeof body.chatId === "string" && /^-?[0-9]{1,20}$/.test(body.chatId) ? body.chatId : null;
     const enrollmentToken = typeof body.enrollmentToken === "string" ? body.enrollmentToken : null;
     if (!chatId || !enrollmentToken) return reply.code(400).send({ error: "INVALID_REQUEST" });
-    const active = await dependencies.interview.db.query("SELECT 1 FROM control_plane.telegram_interview_bindings WHERE chat_id = $1 AND state = 'active'", [chatId]);
+    // A binding to a trip its owner has since removed holds the chat no longer: the chat may start an interview for another trip.
+    const active = await dependencies.interview.db.query(
+      `SELECT 1 FROM control_plane.telegram_interview_bindings b
+        WHERE b.chat_id = $1 AND b.state = 'active' AND ${tripNotRemovedSql("b.trip_id")}`, [chatId]);
     if (active.rows[0]) return reply.code(409).send({ error: "CHAT_ALREADY_BOUND" });
     const started = await startSession(dependencies.interview.db, enrollmentToken, log);
     if (!started.ok) return reply.code(started.reason === "TRIP_NOT_DRAFT" ? 409 : 401).send({ error: started.reason });
     try {
-      await dependencies.interview.db.query(
-        `INSERT INTO control_plane.telegram_interview_bindings(chat_id, trip_id, session_id, state)
-         VALUES ($1, $2, $3, 'active')`, [chatId, started.view.tripId, started.sessionId]);
+      // One row per chat: a removed trip's row is taken over, whatever its state. Any other row is a conflict, as before.
+      const bound = await dependencies.interview.db.query(
+        `INSERT INTO control_plane.telegram_interview_bindings AS b (chat_id, trip_id, session_id, state)
+         VALUES ($1, $2, $3, 'active')
+         ON CONFLICT (chat_id) DO UPDATE
+           SET trip_id = EXCLUDED.trip_id, session_id = EXCLUDED.session_id, state = 'active', created_at = now(), updated_at = now()
+           WHERE NOT ${tripNotRemovedSql("b.trip_id")}
+         RETURNING chat_id`, [chatId, started.view.tripId, started.sessionId]);
+      if (!bound.rowCount) throw new Error("chat already bound");
     } catch (error) {
       // A chat binding race must not reveal the newly minted bearer. Remove
       // the losing session and return the trip to draft so the organizer can

@@ -515,6 +515,61 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
   non-blocking per-trip lock for their whole run; a second is refused `already_running` (the plan mode takes none).
 - The purge phase is claimed when `purge_after` has passed and the request is `closed` (not `held`).
 
+As built for the close phase (S2, `control_plane_worker/trip_delete.py`; the points the text above left open):
+
+- **The channel** is `TRIP_TEARDOWN_SSH_HOST`, `_USER`, `_KEY` and `_KNOWN_HOSTS`. All four or none: with none the
+  sweep claims nothing and the worker says so at start; with some, with a key or pin that is not a file, or with a
+  key that group or others can open, the worker refuses to start. There is no default and no trust-on-first-use. This
+  channel's ssh reads no ssh_config and no global known_hosts of the machine, and gives a dead link up after about
+  three minutes of unanswered keepalives. The other forced-command channels are as they were.
+- **What is claimed:** `remove_all` and `delete_draft` only, in `requested`, or in `closing` with no live lease and
+  `next_attempt_at` due. Keep memories waits for S4. The claim is committed before the command is sent, the lease is
+  5 minutes renewed every 30 seconds, and each run has its own lease owner. The sweep does not read the `trip_delete`
+  switch: a request row exists only because the owner's route accepted it.
+- **A build or a rollout that may be running** holds the request back without using an attempt: a provision job that
+  is not `succeeded`, `failed` or `cancelled`; a `failed` or `cancelled` one whose last heartbeat is under an hour old
+  (four job leases: the heartbeat stops when the job leaves `leased`, and the deploy runs on); or a
+  `trip-rollout.py` rollout `running` and under four hours old. The rollout command refuses a marked trip, and so does
+  `reconcile_companion`; the gateway reconcile stops its companion (`TEARDOWN`).
+- **A rollout and a request cannot pass each other.** The rollout writes its `running` row, before any step, only for
+  a trip that is not marked, and under a lock on the trip's row that the request's own lock conflicts with. So a
+  request made first stops the rollout, and a rollout recorded first is what the claim above waits for. The forced
+  command reads the same rows: while one is under four hours old it refuses `rollout_active` at the start, and one that
+  appears while it runs stops it before the next step (`request_not_valid`). Both are tried again.
+- **Attempts:** at most 8 runs, counted at the claim, so a run that takes its worker down is counted too. The waits
+  are 5, 10, 20, 40, then 60 minutes. A refusal, or a failure on every failed step, that no later run can change ends
+  it at once: `slug_taken`, `profile_protected`, `trip_not_marked`, `not_owner`, `not_confirmed`, `trip_mismatch`,
+  `unsafe_profile`, `unsafe_slug`, `unsafe_trip_id`.
+- **Codes:** only a code the forced command can send is stored or shown; any other word becomes `unrecognised`. A test
+  holds the worker's list to the host's source.
+- **Giving up** sets the state `close_failed` (new), which nothing claims. One `operator_trip_deletion_failed` notice
+  (ids, step, code) and one `trip_deletion_failed` message to the owner are queued: the owner's verified Telegram
+  identity, else the Telegram chat the owner's own interview was held in, else nobody (logged `owner_not_told`). A
+  chat whose organizer link the owner unlinked or replaced is skipped. Never WhatsApp. For `not_owner` the requester
+  does not own the trip, so only the operator notice is queued.
+  An operator sends it round again by setting the row back to `requested` (`docs/control-plane-vm-deployment.md`).
+- **Success** is exit 0, `ok`, this request, and every step of the close listed once each, in the host's order, done
+  or nothing to do: `closed`, `closed_at`, and `purge_after` seven days later, with a `trip.deletion_closed` audit row.
+- **Site invites:** the database step revokes the trip's unused ones and keeps every row (both callers of the
+  teardown). A marked trip takes no new invite (`DELETION_REQUESTED`); the ones it has keep working while its site is
+  up. For a removed trip, making, inspecting and redeeming an invite answer as for an unknown one.
+- **A removed trip** (marked and its slug retired) is not in `GET /v1/trips` and its trip password signs nobody in.
+  The owner's "being removed" row is S5's; `GET /v1/trips/:id` is unchanged.
+- **The interview, once a trip is marked:** no interview link is issued or replaced, and none starts an interview (web,
+  deep link, the bot's bind route, an approved second account); the answer is the existing `TRIP_NOT_DRAFT` (an
+  approval is answered as no longer applicable), and a refused start does not spend the link. An interview already running goes on until the database step closes it: the
+  host's quiet wait is for other trips' interviews only, and nothing a confirmation writes can start a build. The mark
+  stays after a given-up request, so the refusal does too.
+- **The interview, once a trip is removed:** the database step revokes the unused interview links (both callers of the
+  teardown; rows kept). The bot's bind route gives a removed trip's chat row to the next trip, so the chat can start an
+  interview for another one; the teardown does not write that row. Every session token answers as an
+  unknown token does, on every route. By chat: no interview is left live, so a message from that chat is no interview
+  turn, and the agent's read and writes, the confirm and the source-document save find no session. A pending request to
+  approve a second Telegram account has no open link left and is answered as no longer open.
+- **The autostart switch** (`scripts/trip-autostart.py --on`) refuses a marked trip.
+- **A name is not given to another trip** while a trip that held it has a request with no `closed_at`.
+- One run is synchronous on the worker's idle loop, so a build queued during it waits, up to the interviewer's hour.
+
 ### Never racing a build (the reason #390 was split out)
 
 - The request route locks `trips` only, waits at most half a second for it, and reads the trip's jobs before and under
@@ -753,8 +808,8 @@ shape; a code-only rollback leaves them unread`:
   'password_reset', 'invite', 'trip_password', 'telegram'))`, written by every `createWebSession` caller.
 - `trip_deletion_requests`: id, trip_id (text, format-checked, **no foreign key**, so it outlives the purge as the
   tombstone), choice `archive | restore | remove_all | delete_draft`, requested_by, requested_at, running_now,
-  state `requested | closing | closed | held | purging | purged | purge_failed | archived | restored`, purge_after,
-  lease_owner, lease_expires_at, steps jsonb (step name, result, counts, at), report jsonb (counts only). It is the
+  state `requested | closing | close_failed | closed | held | purging | purged | purge_failed | archived | restored`,
+  purge_after, attempts, next_attempt_at, lease_owner, lease_expires_at, steps jsonb (step name, result, counts, at), report jsonb (counts only). It is the
   worker's queue ("The work queue is the request table"). State also takes `snapshotting`, `frozen` and
   `snapshot_failed`.
 - `trip_memory_snapshots` (trip_id, made_at, manifest_digest, allow_list_version, counts) and `trip_memory_items`

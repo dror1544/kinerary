@@ -16,6 +16,7 @@
  */
 import type pg from "pg";
 import { sessionTokenDigest } from "./interview.js";
+import { tripNotRemovedSql } from "./trip-retirement.js";
 import { parseReportedUsage, type UsageLedger } from "./usage-ledger.js";
 
 export const REPORT_BUDGET_MAX = 20;
@@ -57,7 +58,8 @@ export async function reportInterviewUsage(
   const digest = sessionTokenDigest(rawSessionToken);
   const { rows } = await db.query<{ trip_id: string; user_id: string }>(
     `SELECT trip_id, user_id FROM control_plane.intake_sessions
-      WHERE session_token_digest = $1 AND id = $2 AND state <> 'confirmed' AND expired_at IS NULL`,
+      WHERE session_token_digest = $1 AND id = $2 AND state <> 'confirmed' AND expired_at IS NULL
+        AND ${tripNotRemovedSql("intake_sessions.trip_id")}`,
     [digest, sessionId],
   );
   const session = rows[0];
